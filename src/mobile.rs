@@ -354,18 +354,65 @@ struct RouteNow {
     prog: Option<Progress>,
 }
 
-/// The chart moving to a place picked in the list: out a little, across
-/// and in, eased (`fly_target` asks, `step_fly` moves it each frame).
+/// The chart flying to a place picked in the list, as Google Earth does:
+/// out, across and in along the smoothest path for the eye (van Wijk and
+/// Nuij's, as d3's `interpolateZoom`), eased, taking longer the farther it
+/// goes (`fly_target` asks, `step_fly` moves it each frame).
 struct Fly {
-    /// The world point at the chart's middle, and the zoom, at the start.
+    /// The world point at the chart's middle and the zoom at the start.
     from: [f64; 2],
     z0: f64,
     to: [f64; 2],
-    z1: f64,
-    /// How far it zooms out half way, so both ends are in view.
-    hop: f64,
+    /// The view's width in world units at the start and the end.
+    w0: f64,
+    w1: f64,
+    /// The path: its length (`s`), and its shape (`r0`; None when it only
+    /// zooms in place).
+    s: f64,
+    r0: Option<f64>,
     start: f64,
     secs: f64,
+}
+
+/// How much a fly zooms out to travel (van Wijk's ρ; √2 as d3 and
+/// Google Earth feel).
+const FLY_RHO: f64 = std::f64::consts::SQRT_2;
+
+impl Fly {
+    fn new(from: [f64; 2], z0: f64, to: [f64; 2], w0: f64, w1: f64, start: f64) -> Fly {
+        let (rho, rho2) = (FLY_RHO, FLY_RHO * FLY_RHO);
+        let d = (to[0] - from[0]).hypot(to[1] - from[1]);
+        let (s, r0) = if d < 1e-9 * w0.max(w1) {
+            ((w1 / w0).ln().abs() / rho, None)
+        } else {
+            let b0 = (w1 * w1 - w0 * w0 + rho2 * rho2 * d * d) / (2.0 * w0 * rho2 * d);
+            let b1 = (w1 * w1 - w0 * w0 - rho2 * rho2 * d * d) / (2.0 * w1 * rho2 * d);
+            let r0 = ((b0 * b0 + 1.0).sqrt() - b0).ln();
+            let r1 = ((b1 * b1 + 1.0).sqrt() - b1).ln();
+            ((r1 - r0) / rho, Some(r0))
+        };
+        // About a second per unit of path (d3's pace), within limits.
+        let secs = (s * 0.8).clamp(0.8, 4.0);
+        Fly { from, z0, to, w0, w1, s, r0, start, secs }
+    }
+
+    /// The middle point and the view's width at `t` (0 to 1) along the path.
+    fn at(&self, t: f64) -> ([f64; 2], f64) {
+        let rho = FLY_RHO;
+        let s = t * self.s;
+        match self.r0 {
+            None => {
+                let w = if self.s == 0.0 { self.w1 } else { self.w0 * (self.w1 / self.w0).powf(t) };
+                (self.to, w)
+            }
+            Some(r0) => {
+                let d = (self.to[0] - self.from[0]).hypot(self.to[1] - self.from[1]);
+                let u = self.w0 / (rho * rho * d) * (r0.cosh() * (rho * s + r0).tanh() - r0.sinh());
+                let p = [self.from[0] + u * (self.to[0] - self.from[0]), self.from[1] + u * (self.to[1] - self.from[1])];
+                (p, self.w0 * r0.cosh() / (rho * s + r0).cosh())
+            }
+        }
+    }
 }
 
 /// One frame of the phone layout: the screen (points), the system insets,
@@ -1526,23 +1573,22 @@ impl Mobile {
     fn step_fly(&mut self, ctx: &egui::Context, v: &mut View, fr: Frame) {
         let vp = fr.vp;
         let at = [((if self.wide { fr.left } else { 0.0 } + vp.x) / 2.0) as f64, (vp.y / 2.0) as f64];
+        // The chart's width (points) beside the column.
+        let chart_w = (vp.x - if self.wide { fr.left } else { 0.0 }).max(1.0) as f64;
         if let Some((to, z1)) = self.fly_target.take() {
             let from = v.cam.screen_to_world(at, v.vp);
             let z0 = v.cam.zoom();
-            // Zoom out on the way until both ends fit in the view.
-            let px = ((to[0] - from[0]).hypot(to[1] - from[1])) * v.cam.scale;
-            let fit = if px > 1.0 { z0 + (0.6 * vp.x.min(vp.y) as f64 / px).log2() } else { z0 };
-            let hop = (z0.min(z1) - fit).max(0.0);
-            let secs = if hop > 0.0 { 1.0 } else { 0.6 };
-            self.fly = Some(Fly { from, z0, to, z1, hop, start: fr.now, secs });
+            let w0 = chart_w / v.cam.scale;
+            let w1 = w0 / 2f64.powf(z1 - z0);
+            self.fly = Some(Fly::new(from, z0, to, w0, w1, fr.now));
         }
         let Some(f) = &self.fly else { return };
         let k = ((fr.now - f.start) / f.secs).clamp(0.0, 1.0);
-        let e = if k < 0.5 { 4.0 * k * k * k } else { 1.0 - (2.0 - 2.0 * k).powi(3) / 2.0 };
-        let z = f.z0 + (f.z1 - f.z0) * e - f.hop * (std::f64::consts::PI * e).sin();
-        let w = [f.from[0] + (f.to[0] - f.from[0]) * e, f.from[1] + (f.to[1] - f.from[1]) * e];
-        v.cam.set_zoom(z);
-        v.place(w, at);
+        // Eased in and out (smootherstep) so it sets off and lands softly.
+        let e = k * k * k * (k * (6.0 * k - 15.0) + 10.0);
+        let (p, w) = f.at(e);
+        v.cam.set_zoom(f.z0 + (f.w0 / w).log2());
+        v.place(p, at);
         if k >= 1.0 {
             self.fly = None;
         } else {
@@ -3319,5 +3365,30 @@ mod locate_tests {
         m.locate = Follow;
         m.unfollow();
         assert_eq!(m.locate, Free);
+    }
+}
+
+#[cfg(test)]
+mod fly_tests {
+    use super::Fly;
+
+    #[test]
+    fn a_fly_starts_and_lands_where_asked_and_zooms_out_between() {
+        let f = Fly::new([0.0, 0.0], 12.0, [1000.0, 500.0], 100.0, 50.0, 0.0);
+        let (p, w) = f.at(0.0);
+        assert!(p[0].abs() < 1e-6 && p[1].abs() < 1e-6 && (w - 100.0).abs() < 1e-6);
+        let (p, w) = f.at(1.0);
+        assert!((p[0] - 1000.0).abs() < 1e-3 && (p[1] - 500.0).abs() < 1e-3 && (w - 50.0).abs() < 1e-3, "{p:?} {w}");
+        // Far apart: it pulls out well past either end's view.
+        assert!(f.at(0.5).1 > 300.0);
+        assert!((0.8..=4.0).contains(&f.secs));
+    }
+
+    #[test]
+    fn a_fly_in_place_only_zooms() {
+        let f = Fly::new([5.0, 5.0], 10.0, [5.0, 5.0], 80.0, 20.0, 0.0);
+        let (p, w) = f.at(0.5);
+        assert_eq!(p, [5.0, 5.0]);
+        assert!((w - 40.0).abs() < 1e-6);
     }
 }
