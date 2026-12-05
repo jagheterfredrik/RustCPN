@@ -10,6 +10,8 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use rayon::prelude::*;
+
 use crate::scene::TILE;
 
 /// Grid cells per tile side (at z14 one cell is about 10 m).
@@ -45,6 +47,13 @@ pub struct TileRaster {
     pub cells: Box<[u8]>,
     /// Cells per side.
     pub n: usize,
+    /// One bit per cell (empty = none set): the cell has charted water
+    /// deeper than its own value somewhere inside it. See
+    /// `DepthGrid::candidate`.
+    pub cand: Vec<u64>,
+    /// Buoys, beacons, piles and mooring posts in the tile (0..1 across
+    /// it): the finished route is kept off them (`keep_off`).
+    pub marks: Vec<[f32; 2]>,
 }
 
 impl TileRaster {
@@ -55,7 +64,15 @@ impl TileRaster {
 
     /// A raster with `n`×`n` cells (finer than `CELLS` for refining routes).
     pub fn with_cells(n: usize) -> Self {
-        TileRaster { cells: vec![0u8; n * n].into_boxed_slice(), n }
+        TileRaster { cells: vec![0u8; n * n].into_boxed_slice(), n, cand: Vec::new(), marks: Vec::new() }
+    }
+
+    /// Sets the candidate bit of cell `i` (row-major).
+    pub fn mark(&mut self, i: usize) {
+        if self.cand.is_empty() {
+            self.cand = vec![0u64; (self.n * self.n).div_ceil(64)];
+        }
+        self.cand[i / 64] |= 1 << (i % 64);
     }
 
     /// Cells per ~19 m, i.e. per 1/64 of a tile (scales distances given in
@@ -148,6 +165,37 @@ impl TileRaster {
         }
     }
 
+    /// Applies `f` to every cell a polyline passes through (sampled every
+    /// quarter cell), not just those whose centre it is nearest. Pieces
+    /// along or beyond the tile's edge are skipped: that is where the tile
+    /// cut the area, not an edge of it.
+    pub fn trace(&mut self, line: &[[f32; 2]], closed: bool, mut f: impl FnMut(&mut u8)) {
+        let step = EXT / self.n as f32;
+        let n = line.len();
+        let segs = if closed { n } else { n.saturating_sub(1) };
+        for i in 0..segs {
+            let (a, b) = (line[i], line[(i + 1) % n]);
+            let out = |k: usize| (a[k] <= 0.0 && b[k] <= 0.0) || (a[k] >= EXT && b[k] >= EXT);
+            if out(0) || out(1) {
+                continue;
+            }
+            let k = ((b[0] - a[0]).hypot(b[1] - a[1]) / (step * 0.25)).ceil().max(1.0) as usize;
+            let mut last = usize::MAX;
+            for s in 0..=k {
+                let t = s as f32 / k as f32;
+                let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                if x < 0.0 || y < 0.0 || x >= EXT || y >= EXT {
+                    continue;
+                }
+                let j = ((y / step) as usize).min(self.n - 1) * self.n + ((x / step) as usize).min(self.n - 1);
+                if j != last {
+                    f(&mut self.cells[j]);
+                    last = j;
+                }
+            }
+        }
+    }
+
     pub fn point(&mut self, p: [f32; 2], mut f: impl FnMut(&mut u8)) {
         let step = EXT / self.n as f32;
         if p[0] < 0.0 || p[1] < 0.0 || p[0] >= EXT || p[1] >= EXT {
@@ -167,17 +215,34 @@ pub struct DepthGrid {
     /// Tile → slot in `data` (u32::MAX = no tile).
     slot: Vec<u32>,
     data: Vec<u8>,
+    /// Candidate bits per slot (None: the tile has none). See `candidate`.
+    cand: Vec<Option<Box<[u64]>>>,
+    /// Cells of narrow passages found open against the chart's outlines by
+    /// earlier routes, by the depth code and the least width asked for.
+    proven: std::sync::Mutex<std::collections::HashMap<(u8, u64), Opened>>,
+    /// Buoys, beacons, piles and mooring posts (world units), by the tile
+    /// of the data they are in.
+    marks: std::collections::HashMap<(i64, i64), Vec<[f64; 2]>>,
     /// Lock chamber cells → index into `locks`.
     lock_cells: std::collections::HashMap<(i64, i64), u16>,
     pub locks: Vec<Lock>,
-    /// Cells per tile side (`CELLS`, or more for a refining grid).
+    /// Cells per tile side (`CELLS`, or more for a refining grid; a power
+    /// of two)…
     cells: usize,
+    /// …and its log2.
+    shift: u32,
     /// Tile (top zoom, relative to the data's north-west corner) at cell
     /// (0, 0): non-zero for a refining grid over part of the data.
     origin: (i64, i64),
     /// Rasterises a rectangle of tiles at a finer resolution, for refining
-    /// fallback routes: (first tile, tiles across, tiles down, cells per tile).
+    /// fallback routes: (first tile, tiles across, tiles down, cells per
+    /// tile).
     pub refine: Option<Box<dyn Fn((i64, i64), usize, usize, usize) -> Option<DepthGrid> + Send + Sync>>,
+    /// The outlines of a rectangle of tiles (first tile, tiles across,
+    /// tiles down), for checking narrow passages against them (`mesh`).
+    pub shapes: Option<Box<dyn Fn((i64, i64), usize, usize) -> Option<Vec<crate::mesh::Shapes>> + Send + Sync>>,
+    /// The chart has no depth areas; all water counts as deep enough.
+    pub assumed_depth: bool,
 }
 
 /// A lock found from its gates.
@@ -197,13 +262,38 @@ impl DepthGrid {
     pub fn with_cells(tw: usize, th: usize, cells: usize, origin: (i64, i64), tiles: Vec<((usize, usize), TileRaster)>) -> Self {
         let mut slot = vec![u32::MAX; tw * th];
         let mut data = Vec::with_capacity(tiles.len() * cells * cells);
+        let mut cand = Vec::with_capacity(tiles.len());
+        let mut marks = std::collections::HashMap::new();
         for ((x, y), r) in tiles {
             if x < tw && y < th && r.n == cells {
+                if !r.marks.is_empty() {
+                    let t = (x as i64 + origin.0, y as i64 + origin.1);
+                    let w = |p: &[f32; 2]| [(t.0 as f64 + p[0] as f64) * TILE, (t.1 as f64 + p[1] as f64) * TILE];
+                    marks.insert(t, r.marks.iter().map(w).collect());
+                }
                 slot[y * tw + x] = (data.len() / (cells * cells)) as u32;
                 data.extend_from_slice(&r.cells);
+                cand.push((!r.cand.is_empty()).then(|| r.cand.into_boxed_slice()));
             }
         }
-        DepthGrid { tw, th, slot, data, lock_cells: Default::default(), locks: Vec::new(), cells, origin, refine: None }
+        assert!(cells.is_power_of_two(), "{cells} cells per tile");
+        DepthGrid {
+            tw,
+            th,
+            slot,
+            data,
+            cand,
+            proven: Default::default(),
+            marks,
+            lock_cells: Default::default(),
+            locks: Vec::new(),
+            cells,
+            shift: cells.trailing_zeros(),
+            origin,
+            refine: None,
+            shapes: None,
+            assumed_depth: false,
+        }
     }
 
     pub fn width(&self) -> i64 {
@@ -224,12 +314,35 @@ impl DepthGrid {
             return 0;
         }
         let (x, y) = (x as usize, y as usize);
-        let n = self.cells;
-        let s = self.slot[(y / n) * self.tw + x / n];
+        // Shifts and masks: the hot path of the planner.
+        let (sh, m) = (self.shift, self.cells - 1);
+        let s = self.slot[(y >> sh) * self.tw + (x >> sh)];
         if s == u32::MAX {
             return 0;
         }
-        self.data[s as usize * n * n + (y % n) * n + x % n]
+        self.data[((s as usize) << (2 * sh)) + ((y & m) << sh) + (x & m)]
+    }
+
+    /// The cell has charted water deeper than its own value somewhere
+    /// inside it: an edge of a deeper depth area passes through it, or a
+    /// thin shoreline construction blocks it. A passage narrower than the
+    /// grid can show is made of such cells; the planner may try them when
+    /// asked to look for narrow passages, and checks on a finer grid.
+    #[inline]
+    pub fn candidate(&self, x: i64, y: i64) -> bool {
+        if x < 0 || y < 0 || x >= self.width() || y >= self.height() {
+            return false;
+        }
+        let (x, y) = (x as usize, y as usize);
+        let (sh, m) = (self.shift, self.cells - 1);
+        let s = self.slot[(y >> sh) * self.tw + (x >> sh)];
+        if s == u32::MAX {
+            return false;
+        }
+        self.cand[s as usize].as_ref().is_some_and(|b| {
+            let i = ((y & m) << sh) + (x & m);
+            b[i / 64] & (1 << (i % 64)) != 0
+        })
     }
 
     /// Sets `bits` on the cells of an area known only by its outline (world
@@ -365,6 +478,24 @@ impl DepthGrid {
         }
     }
 
+    /// The buoys and posts within `d` of the box `lo`..`hi` (world units).
+    fn marks_near(&self, lo: [f64; 2], hi: [f64; 2], d: f64) -> Vec<[f64; 2]> {
+        let mut out = Vec::new();
+        if self.marks.is_empty() {
+            return out;
+        }
+        let t = |v: f64| (v / TILE).floor() as i64;
+        let inside = |p: &&[f64; 2]| p[0] >= lo[0] - d && p[0] <= hi[0] + d && p[1] >= lo[1] - d && p[1] <= hi[1] + d;
+        for ty in t(lo[1] - d)..=t(hi[1] + d) {
+            for tx in t(lo[0] - d)..=t(hi[0] + d) {
+                if let Some(m) = self.marks.get(&(tx, ty)) {
+                    out.extend(m.iter().filter(inside));
+                }
+            }
+        }
+        out
+    }
+
     /// World units per cell of this grid.
     pub fn cs(&self) -> f64 {
         TILE / self.cells as f64
@@ -405,8 +536,79 @@ impl DepthGrid {
         ((w[0] / s).floor() as i64, (w[1] / s).floor() as i64)
     }
 
+    /// Copies cells [x0, x0 + out.len()) of row `y` into `out` (0 outside
+    /// the data), a tile's run at a time.
+    fn row_into(&self, x0: i64, y: i64, out: &mut [u8]) {
+        out.fill(0);
+        if y < 0 || y >= self.height() {
+            return;
+        }
+        let n = self.cells as i64;
+        let (ty, ry) = ((y / n) as usize, (y % n) as usize);
+        let end = (x0 + out.len() as i64).min(self.width());
+        let mut x = x0.max(0);
+        while x < end {
+            let (tx, off) = ((x / n) as usize, x % n);
+            let take = (n - off).min(end - x) as usize;
+            let s = self.slot[ty * self.tw + tx];
+            if s != u32::MAX {
+                let base = s as usize * self.cells * self.cells + ry * self.cells + off as usize;
+                let o = (x - x0) as usize;
+                out[o..o + take].copy_from_slice(&self.data[base..base + take]);
+            }
+            x += take as i64;
+        }
+    }
+
+    /// Water at least `need` deep (depth code), a lock chamber or an opened
+    /// cell joins
+    /// cells `a` and `b`, 4-connected (which is what the planner can reach).
+    /// Floods from both ends in turn and stops when either side runs out,
+    /// so a point in a small basin is settled quickly however big the grid.
+    /// With `banned`, candidate cells other than those join them too.
+    fn water_connected(&self, a: (i64, i64), b: (i64, i64), need: u8, open: &Opened, banned: Option<&Opened>) -> bool {
+        let (w, h) = (self.width(), self.height());
+        let ok = |x: i64, y: i64| {
+            self.at(x, y) & DEPTH >= need
+                || self.is_lock(x, y)
+                || (!open.is_empty() && open.contains(&(x, y)))
+                || banned.is_some_and(|b| self.candidate(x, y) && !b.contains(&(x, y)))
+        };
+        if !ok(a.0, a.1) || !ok(b.0, b.1) {
+            return false;
+        }
+        let bits = (w * h) as usize;
+        let mut seen = [vec![0u64; bits.div_ceil(64)], vec![0u64; bits.div_ceil(64)]];
+        let mut stacks = [vec![(a.0, a.1)], vec![(b.0, b.1)]];
+        for (s, c) in [a, b].into_iter().enumerate() {
+            let i = (c.1 * w + c.0) as usize;
+            seen[s][i / 64] |= 1 << (i % 64);
+        }
+        let mut side = 0;
+        loop {
+            // A few thousand cells from one side, then the other.
+            for _ in 0..4096 {
+                let Some((x, y)) = stacks[side].pop() else { return false };
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue;
+                    }
+                    let j = (ny * w + nx) as usize;
+                    if seen[1 - side][j / 64] & (1 << (j % 64)) != 0 {
+                        return true;
+                    }
+                    if seen[side][j / 64] & (1 << (j % 64)) == 0 && ok(nx, ny) {
+                        seen[side][j / 64] |= 1 << (j % 64);
+                        stacks[side].push((nx, ny));
+                    }
+                }
+            }
+            side = 1 - side;
+        }
+    }
+
     pub fn bytes(&self) -> usize {
-        self.data.len() + self.slot.len() * 4
+        self.data.len() + self.slot.len() * 4 + self.cand.iter().flatten().map(|b| b.len() * 8).sum::<usize>()
     }
 }
 
@@ -498,10 +700,12 @@ pub fn area_cells(lines: &[Vec<[f64; 2]>]) -> Option<Vec<(i64, i64)>> {
 
 // ------------------------------------------------- route planner --------
 //
-// The route planner: an A* search
-// over this grid (16 directions, exact heuristic). A cell costs more the
-// closer it is to land or shallows, out to the chosen shore margin, and less
-// if it is a charted waterway (when fairways are preferred). With no margin
+// The route planner: an A* search over this grid (16 directions), guided
+// by a lower bound on the cost to B worked out on a coarse grid of blocks
+// (`Coarse`), so it heads along open water and fairways and round land
+// without searching the dead ends. A cell costs more the closer it is to
+// land or shallows, out to the chosen shore margin, and less if it is a
+// charted waterway (when fairways are preferred). With no margin
 // and no fairway preference every cell costs the same and the result is the
 // shortest path. The cell path is then straightened with line-of-sight
 // shortcuts that are no more expensive than the stretch they replace.
@@ -522,9 +726,19 @@ pub struct Route {
     /// Stretches through land, structures or too-shallow water, in order.
     /// Only a fallback route (when no water route exists) has any.
     pub crossings: Vec<Crossing>,
+    /// Stretches through passages too narrow for the grid, found open on a
+    /// finer one (only when asked to look for them: `Prefs::narrow`).
+    pub narrow: Vec<Crossing>,
+    /// Buoys and posts the route still passes within `MARK_MIN` cells of
+    /// (there was no room to move it further off): where, and how close
+    /// (world units). Not a fault, so nothing warns of it.
+    pub close: Vec<([f64; 2], f64)>,
+    /// The blocked cells (of the grid planned on) under `crossings`.
+    used: Vec<(i64, i64)>,
 }
 
 /// A stretch of a fallback route that is not navigable at the asked depth.
+#[derive(Clone)]
 pub struct Crossing {
     /// Ends, in world units.
     pub from: [f64; 2],
@@ -533,6 +747,9 @@ pub struct Crossing {
     pub land: bool,
     /// Shallowest charted depth on it (m), if it passes charted water.
     pub depth_m: Option<f64>,
+    /// A narrow passage checked against the chart's outlines: how wide it
+    /// is at its narrowest (world units).
+    pub width: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -557,13 +774,19 @@ pub struct Prefs {
     /// Extra cost (in cells of open water) for passing a lock: its wait
     /// time at the boat's speed.
     pub lock_cost: f32,
+    /// Also try passages too narrow for the grid to show (`plan_narrow`).
+    /// Off: the planner as it was before that (`plan_both` gives both).
+    pub narrow: bool,
+    /// …which must be this wide, measured on a triangulation of the chart's
+    /// outlines (`mesh`; world units; 0 = any).
+    pub min_width: f64,
 }
 
 impl Prefs {
     /// No shore margin, no fairway preference: the shortest path.
     #[allow(dead_code)]
     pub fn shortest(min_depth: f64) -> Prefs {
-        Prefs { min_depth, shore_cells: 0.0, waterway: 0, waterway_factor: 1.0, slack: DEFAULT_SLACK, pref_depth: 0.0, lock_cost: 0.0 }
+        Prefs { min_depth, shore_cells: 0.0, waterway: 0, waterway_factor: 1.0, slack: DEFAULT_SLACK, pref_depth: 0.0, lock_cost: 0.0, narrow: false, min_width: 0.0 }
     }
 }
 
@@ -583,7 +806,7 @@ const WATERWAY_SHORE: f32 = 0.5;
 /// where the path curves gently or steps between waterways.
 pub const DEFAULT_SLACK: f32 = 1.05;
 /// Largest search window, in cells (1 byte each, plus search state only
-/// where the search goes). The whole 14k-tile data set is ~92M cells.
+/// where the search goes). A 14k-tile data set is ~240M cells.
 const MAX_CELLS: usize = 400_000_000;
 
 /// Fallback when no water route exists: blocked cells (land, structures or
@@ -599,6 +822,17 @@ const MAX_CROSS_K: usize = 8;
 #[cfg(test)]
 const MAX_CROSS_CELLS: usize = MAX_CROSS_K * SCALE as usize;
 
+/// Looking for narrow passages: what a candidate cell (`DepthGrid::
+/// candidate`) costs until a finer grid has shown it open, in cells of open
+/// water. Dear enough that a route only tries one where it saves a real
+/// detour (~200 m a cell) and not to cut a corner in a canal the grid shows
+/// anyway; cheap enough that a canal lost for a few cells is still found.
+const NARROW: f32 = 20.0;
+/// Rounds of planning with candidates, checking them, and planning again…
+const NARROW_ROUNDS: usize = 6;
+/// …each ruling out the candidates this close (cells) to those it tried.
+const BAN_R: i64 = 12;
+
 /// 16 directions: the 8 neighbours and the 8 knight moves.
 const DIRS: [(i32, i32); 16] = [
     (1, 0), (-1, 0), (0, 1), (0, -1),
@@ -606,6 +840,40 @@ const DIRS: [(i32, i32); 16] = [
     (2, 1), (2, -1), (-2, 1), (-2, -1),
     (1, 2), (1, -2), (-1, 2), (-1, -2),
 ];
+
+/// Rows per strip when building a window's clearance in parallel.
+const STRIP: usize = 256;
+
+/// Two-pass 3-4 chamfer distance to the 0 cells of `d` (`w`×`h`), in
+/// place: other cells start at the cap.
+fn chamfer(d: &mut [u8], w: usize, h: usize) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut v = d[i];
+            if x > 0 { v = v.min(d[i - 1].saturating_add(3)) }
+            if y > 0 {
+                v = v.min(d[i - w].saturating_add(3));
+                if x > 0 { v = v.min(d[i - w - 1].saturating_add(4)) }
+                if x + 1 < w { v = v.min(d[i - w + 1].saturating_add(4)) }
+            }
+            d[i] = v;
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            let mut v = d[i];
+            if x + 1 < w { v = v.min(d[i + 1].saturating_add(3)) }
+            if y + 1 < h {
+                v = v.min(d[i + w].saturating_add(3));
+                if x + 1 < w { v = v.min(d[i + w + 1].saturating_add(4)) }
+                if x > 0 { v = v.min(d[i + w - 1].saturating_add(4)) }
+            }
+            d[i] = v;
+        }
+    }
+}
 
 /// The grid around A and B with per-cell cost.
 struct Window<'a> {
@@ -633,10 +901,18 @@ struct Window<'a> {
     lock_cost: f32,
     /// Fallback search: blocked cells are passable at `CROSS_*` cost.
     cross: bool,
+    /// Looking for narrow passages: candidate cells are passable at
+    /// `NARROW` cost, except these (ruled out on a finer grid).
+    banned: Option<&'a Opened>,
+    /// Cells found open on a finer grid, and the depth code asked for.
+    open: &'a Opened,
+    need: u8,
 }
 
 impl<'a> Window<'a> {
-    fn new(grid: &'a DepthGrid, x0: i64, y0: i64, x1: i64, y1: i64, p: Prefs, cross: bool) -> Window<'a> {
+    /// The window [x0, x1) × [y0, y1) of `grid`, with `open` cells
+    /// navigable whatever their depth (passages found on a finer grid).
+    fn new(grid: &'a DepthGrid, x0: i64, y0: i64, x1: i64, y1: i64, p: Prefs, open: &'a Opened) -> Window<'a> {
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let need = depth_code(p.min_depth).max(1);
         // Two-pass 3-4 chamfer distance to blocked cells, capped (fits u8).
@@ -644,39 +920,31 @@ impl<'a> Window<'a> {
         let factor = p.waterway_factor.clamp(0.1, 1.0);
         let prefer = p.waterway != 0 && factor < 1.0;
         let cap = (clear_cells * 3.0) as u8 + 4;
+        // In strips of rows, in parallel: a capped distance only looks
+        // `cap / 3` cells away, so each strip with that many rows of its
+        // neighbours' around it comes out exactly as the whole would.
+        let halo = cap as usize / 3 + 1;
         let mut d = vec![0u8; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                if grid.at(x0 + x as i64, y0 + y as i64) & DEPTH >= need {
-                    d[y * w + x] = cap;
+        if w > 0 {
+            d.par_chunks_mut(STRIP * w).enumerate().for_each(|(k, out)| {
+                let (c0, c1) = (k * STRIP, k * STRIP + out.len() / w);
+                let (r0, r1) = (c0.saturating_sub(halo), (c1 + halo).min(h));
+                let mut buf = vec![0u8; (r1 - r0) * w];
+                for (r, row) in buf.chunks_mut(w).enumerate() {
+                    grid.row_into(x0, y0 + (r0 + r) as i64, row);
+                    for c in row.iter_mut() {
+                        *c = if *c & DEPTH >= need { cap } else { 0 };
+                    }
                 }
-            }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let mut v = d[i];
-                if x > 0 { v = v.min(d[i - 1].saturating_add(3)) }
-                if y > 0 {
-                    v = v.min(d[i - w].saturating_add(3));
-                    if x > 0 { v = v.min(d[i - w - 1].saturating_add(4)) }
-                    if x + 1 < w { v = v.min(d[i - w + 1].saturating_add(4)) }
+                for &(x, y) in open {
+                    let (lx, ly) = (x - x0, y - y0 - r0 as i64);
+                    if lx >= 0 && ly >= 0 && (lx as usize) < w && (ly as usize) < r1 - r0 {
+                        buf[ly as usize * w + lx as usize] = cap;
+                    }
                 }
-                d[i] = v;
-            }
-        }
-        for y in (0..h).rev() {
-            for x in (0..w).rev() {
-                let i = y * w + x;
-                let mut v = d[i];
-                if x + 1 < w { v = v.min(d[i + 1].saturating_add(3)) }
-                if y + 1 < h {
-                    v = v.min(d[i + w].saturating_add(3));
-                    if x + 1 < w { v = v.min(d[i + w + 1].saturating_add(4)) }
-                    if x > 0 { v = v.min(d[i + w - 1].saturating_add(4)) }
-                }
-                d[i] = v;
-            }
+                chamfer(&mut buf, w, r1 - r0);
+                out.copy_from_slice(&buf[(c0 - r0) * w..(c1 - r0) * w]);
+            });
         }
         // Lock chambers are navigable whatever the depth asked for (their
         // depth is not charted).
@@ -719,7 +987,7 @@ impl<'a> Window<'a> {
             }
         }
         let pref_code = if p.pref_depth > p.min_depth.max(0.0) { depth_code(p.pref_depth) } else { 0 };
-        Window { grid, x0, y0, w, h, clear, lut, dlut, pref_code, way: p.waterway, slack: p.slack.max(1.0), min_cost, locks, lock_bits, lock_cost: p.lock_cost.max(0.0), cross }
+        Window { grid, x0, y0, w, h, clear, lut, dlut, pref_code, way: p.waterway, slack: p.slack.max(1.0), min_cost, locks, lock_bits, lock_cost: p.lock_cost.max(0.0), cross: false, banned: None, open, need }
     }
 
     #[inline]
@@ -744,13 +1012,40 @@ impl<'a> Window<'a> {
     /// The search may enter the cell (any cell in a fallback search).
     #[inline]
     fn passable(&self, i: usize) -> bool {
-        self.cross || self.clear[i] != 0
+        self.clear[i] != 0 || self.cross || self.maybe(i)
+    }
+    /// Looking for narrow passages: a blocked cell that may hold one.
+    #[inline]
+    fn maybe(&self, i: usize) -> bool {
+        self.banned.is_some_and(|banned| {
+            let c = (self.x0 + (i % self.w) as i64, self.y0 + (i / self.w) as i64);
+            self.grid.candidate(c.0, c.1) && !banned.contains(&c)
+        })
+    }
+    /// Water, or a cell that may hold a narrow passage.
+    #[inline]
+    fn maybe_at(&self, x: i32, y: i32) -> bool {
+        self.idx(x, y).is_some_and(|i| self.clear[i] != 0 || self.maybe(i))
+    }
+    /// A cell that is navigable only because a finer grid found it open.
+    fn opened(&self, x: i32, y: i32) -> bool {
+        !self.open.is_empty()
+            && self.idx(x, y).is_some_and(|i| self.raw(i) & DEPTH < self.need && !self.in_lock(i) && self.open.contains(&(self.x0 + x as i64, self.y0 + y as i64)))
+    }
+    /// Cost of a cell that is not navigable water.
+    #[inline]
+    fn blocked_cost(&self) -> f32 {
+        if self.banned.is_some() && !self.cross { NARROW } else { CROSS }
     }
     #[inline]
     fn cost(&self, i: usize) -> f32 {
-        let raw = self.raw(i);
+        self.cost_raw(i, self.raw(i))
+    }
+    /// `cost` given the cell's raw grid byte.
+    #[inline]
+    fn cost_raw(&self, i: usize, raw: u8) -> f32 {
         if self.clear[i] == 0 {
-            return CROSS;
+            return self.blocked_cost();
         }
         let w = (raw & self.way != 0) as usize;
         self.lut[w][self.clear[i] as usize] + self.dlut[w][(raw & DEPTH) as usize]
@@ -811,12 +1106,12 @@ impl<'a> Window<'a> {
                 if last != usize::MAX {
                     let (lx, ly) = ((last % self.w) as i32, (last / self.w) as i32);
                     if lx != x && ly != y && !(self.water(x, ly) && self.water(lx, y)) {
-                        if !self.cross {
+                        if !self.cross && !(self.maybe_at(x, ly) && self.maybe_at(lx, y)) {
                             return None;
                         }
                         // Squeezing past a blocked corner is a crossing too.
-                        total += CROSS;
-                        crossing += CROSS;
+                        total += self.blocked_cost();
+                        crossing += self.blocked_cost();
                     }
                 }
                 last = i;
@@ -835,12 +1130,14 @@ impl<'a> Window<'a> {
     }
 
     /// A*. Returns the cell path and the cost to reach each cell on it.
-    fn search(&self, sa: (i32, i32), sb: (i32, i32)) -> Result<(Vec<(i32, i32)>, Vec<f32>, usize), String> {
+    fn search(&self, sa: (i32, i32), sb: (i32, i32), coarse: &Coarse) -> Result<(Vec<(i32, i32)>, Vec<f32>, usize), String> {
         let mut st = State::new(self.w, self.h);
         let mut open: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
         let goal = self.idx(sb.0, sb.1).unwrap();
         let hk = self.min_cost;
-        let h = |x: i32, y: i32| ((x - sb.0) as f32).hypot((y - sb.1) as f32) * hk;
+        // The straight line at the cheapest cost, or the coarse grid's
+        // bound if higher (it sees land to go round, shores and fairways).
+        let h = |x: i32, y: i32| (((x - sb.0) as f32).hypot((y - sb.1) as f32) * hk).max(coarse.h(x, y));
         let s = self.idx(sa.0, sa.1).unwrap();
         st.set(s, 0.0, 16);
         open.push(Reverse((h(sa.0, sa.1).to_bits(), s as u32)));
@@ -876,10 +1173,14 @@ impl<'a> Window<'a> {
                 let mut squeeze = 0.0f32;
                 for (cx, cy) in sides {
                     if !self.water(cx, cy) {
-                        if !self.cross {
+                        if self.cross {
+                            if let Some(si) = self.idx(cx, cy) {
+                                squeeze = squeeze.max(self.cost(si));
+                            }
+                        } else if self.maybe_at(cx, cy) {
+                            squeeze = squeeze.max(NARROW);
+                        } else {
                             squeeze = f32::INFINITY;
-                        } else if let Some(si) = self.idx(cx, cy) {
-                            squeeze = squeeze.max(self.cost(si));
                         }
                     }
                 }
@@ -893,8 +1194,12 @@ impl<'a> Window<'a> {
                     ng += self.lock_cost;
                 }
                 if ng < st.g(ni) {
+                    let hn = h(nx, ny);
+                    if hn.is_infinite() {
+                        continue; // cut off from the goal
+                    }
                     st.set(ni, ng, di as u8);
-                    open.push(Reverse(((ng + h(nx, ny)).to_bits(), ni as u32)));
+                    open.push(Reverse(((ng + hn).to_bits(), ni as u32)));
                 }
             }
         }
@@ -918,6 +1223,160 @@ impl<'a> Window<'a> {
         cells.reverse();
         costs.reverse();
         Ok((cells, costs, expanded))
+    }
+}
+
+/// Coarse block side, in units of `DepthGrid::k` (~19 m): 8 → ~150 m, i.e.
+/// 16×16 cells of the normal grid.
+const COARSE_K: usize = 4;
+/// Coarse distances join block centres along the 16 directions of `DIRS`,
+/// which can be up to 1/cos(13.3°) ≈ 1.028 times the straight line: scale
+/// back by that.
+const OCTILE: f32 = 0.972;
+
+/// A lower bound on the cost to the goal from every block of a coarse grid
+/// over the window, for the A* heuristic. Each block costs the cheapest of
+/// its cells (so fairways, open water and deep water are seen from afar, as
+/// are land and shores to go round), and a reverse Dijkstra from the goal's
+/// block spreads that over the window. Blocks the goal can't be reached from
+/// even on the coarse grid (a block is open if any of its cells is) can't
+/// reach it on the fine grid either: the search skips them.
+struct Coarse {
+    /// Block side in cells.
+    s: i32,
+    cw: usize,
+    /// Cost to the goal's block from each block (∞ = cut off).
+    d: Vec<f32>,
+    /// Allowance for a cell anywhere in its block: one block diagonal at
+    /// the cheapest cost.
+    slack: f32,
+}
+
+impl Coarse {
+    #[inline]
+    fn at(&self, x: i32, y: i32) -> f32 {
+        self.d[(y / self.s) as usize * self.cw + (x / self.s) as usize]
+    }
+    /// Lower bound on the cost from cell (x, y) to the goal (window cells),
+    /// interpolated bilinearly between block centres: a value that jumped
+    /// at block edges would make A* (which never reopens a cell) settle
+    /// cells by worse paths.
+    #[inline]
+    fn h(&self, x: i32, y: i32) -> f32 {
+        let own = self.at(x, y);
+        if own.is_infinite() {
+            return own;
+        }
+        let s = self.s as f32;
+        let ch = (self.d.len() / self.cw) as i32;
+        let (fx, fy) = ((x as f32 + 0.5) / s - 0.5, (y as f32 + 0.5) / s - 0.5);
+        let (ix, iy) = (fx.floor() as i32, fy.floor() as i32);
+        let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+        let v = |bx: i32, by: i32| {
+            let (bx, by) = (bx.clamp(0, self.cw as i32 - 1), by.clamp(0, ch - 1));
+            let d = self.d[by as usize * self.cw + bx as usize];
+            if d.is_finite() { d } else { own }
+        };
+        let top = v(ix, iy) * (1.0 - tx) + v(ix + 1, iy) * tx;
+        let bot = v(ix, iy + 1) * (1.0 - tx) + v(ix + 1, iy + 1) * tx;
+        let d = top * (1.0 - ty) + bot * ty;
+        (d * OCTILE - self.slack).max(0.0)
+    }
+}
+
+impl Window<'_> {
+    /// Navigable water joins `a` and `b` (window cells). The search can
+    /// step diagonally (or a knight's move) only past open side cells, so
+    /// what it can reach is exactly the 4-connected water: a flood fill
+    /// answers this far faster than a search that fails by exhausting it.
+    fn connected(&self, a: (i32, i32), b: (i32, i32)) -> bool {
+        let (Some(s), Some(g)) = (self.idx(a.0, a.1), self.idx(b.0, b.1)) else { return false };
+        if self.clear[s] == 0 || self.clear[g] == 0 {
+            return false;
+        }
+        // (Candidate cells too, when looking for narrow passages.)
+        let w = self.w;
+        let mut seen = vec![0u64; (w * self.h).div_ceil(64)];
+        let mut stack = vec![s as u32];
+        seen[s / 64] |= 1 << (s % 64);
+        while let Some(i) = stack.pop() {
+            let i = i as usize;
+            if i == g {
+                return true;
+            }
+            let (x, y) = (i % w, i / w);
+            for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < self.h, i + w)] {
+                if ok && seen[j / 64] & (1 << (j % 64)) == 0 && self.passable(j) {
+                    seen[j / 64] |= 1 << (j % 64);
+                    stack.push(j as u32);
+                }
+            }
+        }
+        false
+    }
+
+    /// The coarse heuristic towards `goal` (window cells).
+    fn coarse(&self, goal: (i32, i32)) -> Coarse {
+        let s = (COARSE_K * self.grid.k() as usize).max(1);
+        let (cw, ch) = (self.w.div_ceil(s), self.h.div_ceil(s));
+        // Cheapest cell of each block (∞ = no cell the search may enter),
+        // a row of blocks per task.
+        let mut cmin = vec![f32::INFINITY; cw * ch];
+        cmin.par_chunks_mut(cw).enumerate().for_each(|(by, out)| {
+            let mut raw = vec![0u8; self.w];
+            for y in by * s..((by + 1) * s).min(self.h) {
+                self.grid.row_into(self.x0, self.y0 + y as i64, &mut raw);
+                for (x, &r) in raw.iter().enumerate() {
+                    let i = y * self.w + x;
+                    if self.passable(i) {
+                        let c = self.cost_raw(i, r);
+                        let b = &mut out[x / s];
+                        if c < *b {
+                            *b = c;
+                        }
+                    }
+                }
+            }
+        });
+        let mut d = vec![f32::INFINITY; cw * ch];
+        let g = (goal.1 as usize / s) * cw + goal.0 as usize / s;
+        let mut open: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
+        d[g] = 0.0;
+        open.push(Reverse((0f32.to_bits(), g as u32)));
+        let sf = s as f32;
+        while let Some(Reverse((dk, i))) = open.pop() {
+            let i = i as usize;
+            let di = f32::from_bits(dk);
+            if di > d[i] {
+                continue;
+            }
+            let (x, y) = ((i % cw) as i32, (i / cw) as i32);
+            let blk = |x: i32, y: i32| (x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch).then(|| y as usize * cw + x as usize);
+            for &(dx, dy) in &DIRS {
+                let Some(j) = blk(x + dx, y + dy) else { continue };
+                if cmin[j].is_infinite() {
+                    continue;
+                }
+                // The cheapest block the move passes (a knight's move
+                // passes two more): a lower bound whichever way it goes.
+                let (sx, sy) = (dx.signum(), dy.signum());
+                let mut c = cmin[i].min(cmin[j]);
+                if dx.abs() + dy.abs() == 3 {
+                    for (bx, by) in [(x + sx, y), (x, y + sy), (x + sx, y + sy)] {
+                        if let Some(b) = blk(bx, by) {
+                            c = c.min(cmin[b]);
+                        }
+                    }
+                }
+                let len = ((dx * dx + dy * dy) as f32).sqrt();
+                let nd = di + len * sf * c;
+                if nd < d[j] {
+                    d[j] = nd;
+                    open.push(Reverse((nd.to_bits(), j as u32)));
+                }
+            }
+        }
+        Coarse { s: s as i32, cw, d, slack: sf * std::f32::consts::SQRT_2 * self.min_cost }
     }
 }
 
@@ -982,9 +1441,349 @@ const NO_ROUTE: &str = "No water route found at this depth";
 /// planned again on a finer grid (`refine`), which finds passages narrower
 /// than a cell of this one (e.g. a bridge opening between fenders) or
 /// measures the crossing more closely.
+///
+/// A passage the finer grid finds open (a bridge opening, say) is then
+/// opened on this grid too, and the route planned again: with it open there
+/// may be a water route after all, and the fallback's pricing of crossings
+/// (cheap next to a long detour or a lock's wait) must not shape a route
+/// that has none.
+///
+/// Last, the route is moved off the buoys and posts it would run over or
+/// brush past (`keep_off`).
 pub fn plan(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<Route, String> {
-    let r = plan_grid(grid, a, b, prefs)?;
-    Ok(if r.crossings.is_empty() { r } else { refine(grid, r, prefs) })
+    let mut r = if prefs.narrow { plan_narrow(grid, a, b, prefs) } else { plan_wide(grid, a, b, prefs) }?;
+    let legs = r.points.len();
+    keep_off(grid, &mut r, prefs);
+    if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+        eprintln!("  kept off buoys and posts: {} corners added, {} still close", r.points.len() - legs, r.close.len());
+        eprintln!("  final {:?}", r.points.iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect::<Vec<_>>());
+    }
+    Ok(r)
+}
+
+/// `plan` looking for narrow passages, and, if the route it finds uses any,
+/// also the route that keeps to water the grid shows: an alternative for
+/// whoever would rather not squeeze through. There is none if that route
+/// takes the same passages after all (there being no other way), or has to
+/// cross land or shallows.
+#[allow(dead_code)]
+pub fn plan_both(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<(Route, Option<Route>), String> {
+    let main = plan(grid, a, b, Prefs { narrow: true, ..prefs })?;
+    let alt = alternative(grid, a, b, prefs, &main);
+    Ok((main, alt))
+}
+
+/// The alternative to `main`, a route planned looking for narrow passages
+/// (see `plan_both`; apart, so that `main` can be shown while this is
+/// still being planned).
+pub fn alternative(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs, main: &Route) -> Option<Route> {
+    if main.narrow.is_empty() {
+        return None;
+    }
+    let near = 3.0 * grid.cs();
+    let avoids = |alt: &Route, n: &Crossing| {
+        let mid = [(n.from[0] + n.to[0]) / 2.0, (n.from[1] + n.to[1]) / 2.0];
+        alt.points.windows(2).all(|w| seg_dist(mid, w[0], w[1]) > near)
+    };
+    plan(grid, a, b, Prefs { narrow: false, ..prefs }).ok().filter(|alt| alt.crossings.is_empty() && main.narrow.iter().any(|n| avoids(alt, n)))
+}
+
+/// How far a route keeps from a buoy or a post where there is room (grid
+/// cells), or half the way to the next one where two stand closer…
+const MARK_KEEP: f64 = 1.0;
+/// …and how close counts as close (`Route::close`).
+const MARK_MIN: f64 = 0.5;
+
+/// Moves the finished route off the buoys, beacons, piles and mooring posts
+/// it passes too close to: `MARK_KEEP` cells off where there is water for
+/// it, on the side it already passes on if it can. The planning grid does
+/// not show them: a cell is as wide as many a pair of buoys stands apart,
+/// so blocking the cells they are in would shut the very passages they
+/// mark, and still let a route brush past one at the edge of its cell.
+///
+/// A leg passing one too close gets a corner beside it; a corner too close
+/// to one is moved out. The new legs may only run over cells that are deep
+/// enough or that the old ones ran over. Ones at the route's ends are let
+/// be (a mooring is somewhere to go). What is left closer than `MARK_MIN`
+/// cells is listed in `Route::close`.
+fn keep_off(grid: &DepthGrid, r: &mut Route, prefs: Prefs) {
+    let n = r.points.len();
+    if grid.marks.is_empty() || n < 2 {
+        return;
+    }
+    let cs = grid.cs();
+    let (keep, least) = (MARK_KEEP * cs, MARK_MIN * cs);
+    let need = depth_code(prefs.min_depth).max(1);
+    let (a, b) = (r.points[0], r.points[n - 1]);
+    let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    // Every mark near the route, with the distance to keep from it.
+    let mut marks: Vec<([f64; 2], f64)> = Vec::new();
+    for w in r.points.windows(2) {
+        let (lo, hi) = ([w[0][0].min(w[1][0]), w[0][1].min(w[1][1])], [w[0][0].max(w[1][0]), w[0][1].max(w[1][1])]);
+        for m in grid.marks_near(lo, hi, 2.0 * keep) {
+            if seg_dist(m, w[0], w[1]) < 2.0 * keep && dist(m, a) > keep && dist(m, b) > keep && !marks.iter().any(|(o, _)| *o == m) {
+                marks.push((m, keep));
+            }
+        }
+    }
+    if marks.is_empty() {
+        return;
+    }
+    for i in 0..marks.len() {
+        let m = marks[i].0;
+        let next = grid.marks_near(m, m, 2.0 * keep).into_iter().filter(|o| *o != m).map(|o| dist(o, m)).fold(f64::MAX, f64::min);
+        marks[i].1 = keep.min(next / 2.0);
+    }
+    // The cells under a leg, and whether a leg runs only over water deep
+    // enough or over `old` cells.
+    let cells = |p: [f64; 2], q: [f64; 2], f: &mut dyn FnMut((i64, i64)) -> bool| {
+        let steps = (dist(p, q) / (cs / 4.0)).ceil().max(1.0) as usize;
+        (0..=steps).all(|k| {
+            let t = k as f64 / steps as f64;
+            f(grid.cell_of([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]))
+        })
+    };
+    let fits = |legs: &[([f64; 2], [f64; 2])], old: &[([f64; 2], [f64; 2])]| {
+        let mut under = Vec::new();
+        for &(p, q) in old {
+            cells(p, q, &mut |c| {
+                if under.last() != Some(&c) {
+                    under.push(c);
+                }
+                true
+            });
+        }
+        legs.iter().all(|&(p, q)| cells(p, q, &mut |c| grid.at(c.0, c.1) & DEPTH >= need || grid.is_lock(c.0, c.1) || under.contains(&c)))
+    };
+    // No closer to any other mark than it has to be.
+    let clear = |legs: &[([f64; 2], [f64; 2])], but: [f64; 2]| {
+        marks.iter().all(|&(o, k)| o == but || legs.iter().all(|&(p, q)| seg_dist(o, p, q) >= 0.9 * k))
+    };
+    // Connector legs to a start or end off the water are not under way.
+    let (first, last) = (r.snapped.0 as usize, |pts: &Vec<[f64; 2]>| pts.len() - 1 - r.snapped.1 as usize);
+    let mut budget = 8 * marks.len() + 16;
+    'again: while budget > 0 {
+        budget -= 1;
+        let end = last(&r.points);
+        for i in first..end {
+            let (p, q) = (r.points[i], r.points[i + 1]);
+            for &(m, k) in &marks {
+                let d = seg_dist(m, p, q);
+                if d >= 0.9 * k {
+                    continue;
+                }
+                let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                let len = dx.hypot(dy);
+                let t = if len > 0.0 { ((m[0] - p[0]) * dx + (m[1] - p[1]) * dy) / (len * len) } else { 0.0 };
+                // Away from the mark, on the side passed on: straight out
+                // from it, or across the leg where it is run over.
+                let out = |c: [f64; 2]| {
+                    let e = dist(c, m);
+                    if e > 0.01 * cs {
+                        [(c[0] - m[0]) / e, (c[1] - m[1]) / e]
+                    } else if len > 0.0 {
+                        [-dy / len, dx / len]
+                    } else {
+                        [1.0, 0.0]
+                    }
+                };
+                // A corner of the route nearest: move it. (Not an end.)
+                let corner = if t <= 0.0 { i } else { i + 1 };
+                if t <= 0.0 || t >= 1.0 {
+                    if corner <= first || corner >= end {
+                        continue;
+                    }
+                    let (c, before, after) = (r.points[corner], r.points[corner - 1], r.points[corner + 1]);
+                    let u = out(c);
+                    for side in [1.0, -1.0] {
+                        let v = [m[0] + u[0] * k * side, m[1] + u[1] * k * side];
+                        let legs = [(before, v), (v, after)];
+                        if clear(&legs, m) && fits(&legs, &[(before, c), (c, after)]) {
+                            r.points[corner] = v;
+                            continue 'again;
+                        }
+                    }
+                    continue;
+                }
+                // Else a new corner beside it.
+                let c = [p[0] + dx * t, p[1] + dy * t];
+                let u = out(c);
+                for side in [1.0, -1.0] {
+                    let v = [m[0] + u[0] * k * side, m[1] + u[1] * k * side];
+                    let legs = [(p, v), (v, q)];
+                    if clear(&legs, m) && fits(&legs, &[(p, q)]) {
+                        r.points.insert(i + 1, v);
+                        continue 'again;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    let end = last(&r.points);
+    for &(m, _) in &marks {
+        let d = r.points[first..=end].windows(2).map(|w| seg_dist(m, w[0], w[1])).fold(f64::MAX, f64::min);
+        if d < 0.9 * least {
+            r.close.push((m, d));
+        }
+    }
+}
+
+/// `plan` without the experimental search for narrow passages.
+fn plan_wide(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<Route, String> {
+    let mut open = Opened::new();
+    let mut r = plan_grid(grid, a, b, prefs, &open, None)?;
+    for _ in 0..MAX_REPLANS {
+        if r.crossings.is_empty() {
+            return Ok(r);
+        }
+        let (refined, proven, _) = refine(grid, r, prefs);
+        let n = open.len();
+        open.extend(proven);
+        if open.len() == n {
+            return Ok(refined);
+        }
+        match plan_grid(grid, a, b, prefs, &open, None) {
+            Ok(next) => r = next,
+            Err(_) => return Ok(refined),
+        }
+    }
+    Ok(if r.crossings.is_empty() { r } else { refine(grid, r, prefs).0 })
+}
+
+/// `plan`, also looking for passages too narrow for the grid to show
+/// (experimental). The grid samples each cell at its centre, so a canal or
+/// a gap between skerries narrower than a cell and a half can come out
+/// closed, and `plan` then takes whatever detour exists without noticing.
+///
+/// Here the search may also pass through blocked cells that have charted
+/// water somewhere inside (`DepthGrid::candidate`), at `NARROW` cost each.
+/// That route is a guess: every stretch of it through such cells is planned
+/// again on the finer grid (`refine`). Where the finer grid has a water
+/// route, the cells along it are opened (and remembered for later routes);
+/// the candidates tried are then ruled out, with those around them, and the
+/// route is planned again, until it uses only water and opened cells. Its
+/// stretches through opened cells are last checked on the finer grid once
+/// more, and follow the path found there.
+///
+/// With no water route even so, or if the rounds run out, the answer is
+/// `plan`'s without this.
+fn plan_narrow(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<Route, String> {
+    let key = (depth_code(prefs.min_depth).max(1), prefs.min_width.to_bits());
+    let mut open: Opened = grid.proven.lock().ok().and_then(|m| m.get(&key).cloned()).unwrap_or_default();
+    let remember = |open: &Opened| {
+        if let Ok(mut m) = grid.proven.lock() {
+            m.insert(key, open.clone());
+        }
+    };
+    let mut banned = Opened::new();
+    let mut expanded = 0;
+    let mut guess = true;
+    for round in 0..NARROW_ROUNDS + 2 {
+        guess &= round < NARROW_ROUNDS;
+        let mut r = match plan_grid(grid, a, b, prefs, &open, guess.then_some(&banned)) {
+            Ok(r) => r,
+            // Not even through candidates: see what the water alone gives.
+            Err(e) if guess => {
+                if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+                    eprintln!("narrow round {round}: guess failed: {e}");
+                }
+                guess = false;
+                continue;
+            }
+            Err(_) => break,
+        };
+        r.expanded += expanded;
+        if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+            eprintln!("narrow round {round}: guess {guess}, {} unproven, {} proven stretches, {} open, {} banned", r.crossings.len(), r.narrow.len(), open.len(), banned.len());
+        }
+        if r.crossings.is_empty() {
+            if r.narrow.is_empty() {
+                remember(&open);
+                return Ok(r);
+            }
+            // Water and opened cells only: check the opened stretches once
+            // more, as they are used now, and follow the finer grid there.
+            r.crossings = r.narrow.clone();
+            let (mut f, _, widths) = refine(grid, r, prefs);
+            if f.crossings.is_empty() {
+                for n in &mut f.narrow {
+                    n.width = widths.iter().find(|(p, _)| *p == n.from).map(|w| w.1);
+                }
+                remember(&open);
+                return Ok(f);
+            }
+            // Opened cells from different checks let the route through
+            // where the finer grid has no way: close them again.
+            let reach = REFINE_MARGIN_K * grid.k() as f64 * grid.cs();
+            let gone: Vec<(i64, i64)> = open.iter().copied().filter(|&c| f.crossings.iter().any(|x| seg_dist(grid.center_of(c), x.from, x.to) <= reach)).collect();
+            if gone.is_empty() {
+                break;
+            }
+            for c in gone {
+                open.remove(&c);
+                banned.insert(c);
+            }
+            expanded = f.expanded;
+        } else if guess {
+            let used = std::mem::take(&mut r.used);
+            let (f, proven, _) = refine(grid, r, prefs);
+            expanded = f.expanded;
+            let before = (open.len(), banned.len());
+            open.extend(proven);
+            for (x, y) in used {
+                for dy in -BAN_R..=BAN_R {
+                    for dx in -BAN_R..=BAN_R {
+                        if grid.candidate(x + dx, y + dy) {
+                            banned.insert((x + dx, y + dy));
+                        }
+                    }
+                }
+            }
+            // Nothing learnt: the same guess would come again.
+            guess = before != (open.len(), banned.len());
+        } else {
+            break; // no water route: the fallback, as without this
+        }
+    }
+    remember(&open);
+    plan_wide(grid, a, b, Prefs { narrow: false, ..prefs })
+}
+
+/// Distance from `p` to segment `a`–`b`.
+fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (a[0] + dx * t - p[0]).hypot(a[1] + dy * t - p[1])
+}
+
+/// Cells of the grid found open on a finer one (grid cells).
+type Opened = std::collections::HashSet<(i64, i64)>;
+
+/// Times to plan again with newly opened passages.
+const MAX_REPLANS: usize = 3;
+
+/// The grid cells under polyline `pts` (world units), 4-connected: where
+/// two cells in a row touch only at a corner, one side cell too.
+fn line_cells(grid: &DepthGrid, pts: &[[f64; 2]]) -> Vec<(i64, i64)> {
+    let s = grid.cs();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let n = (((b[0] - a[0]).abs().max((b[1] - a[1]).abs()) / s * 3.0).ceil() as usize).max(1);
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let c = grid.cell_of([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            match out.last() {
+                Some(&l) if l == c => continue,
+                Some(&l) if l.0 != c.0 && l.1 != c.1 => out.push((c.0, l.1)),
+                _ => {}
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Fine grid cells per tile for refining crossings (~2.4 m at 59°N).
@@ -1000,21 +1799,36 @@ const REFINE_MAX_TILES: usize = 9;
 /// together), and splices the result in if it crosses less: a passage
 /// narrower than a grid cell is then found, or the crossing is measured at
 /// the finer resolution. Stretches near a lock are left alone (the finer
-/// grid has no lock chambers).
-fn refine(grid: &DepthGrid, mut r: Route, prefs: Prefs) -> Route {
-    let Some(make) = &grid.refine else { return r };
+/// grid has no lock chambers). Also returns the cells of this grid along
+/// each stretch the finer grid found a water route through.
+fn refine(grid: &DepthGrid, mut r: Route, prefs: Prefs) -> (Route, Vec<(i64, i64)>, Vec<([f64; 2], f64)>) {
+    let mut proven = Vec::new();
+    // Narrow passages checked against the outlines: (where the stretch's
+    // crossings start, the passage's width).
+    let mut widths = Vec::new();
+    let mesh = prefs.narrow;
+    if if mesh { grid.shapes.is_none() } else { grid.refine.is_none() } {
+        return (r, proven, widths);
+    }
     let unit = grid.k() as f64 * grid.cs();
     let ratio = (FINE_CELLS / grid.cells_per_tile()).max(1) as f32;
-    let fine_prefs = Prefs { shore_cells: prefs.shore_cells * ratio, lock_cost: prefs.lock_cost * ratio, ..prefs };
+    let fine_prefs = Prefs { shore_cells: prefs.shore_cells * ratio, lock_cost: prefs.lock_cost * ratio, narrow: false, ..prefs };
     let crossings = std::mem::take(&mut r.crossings);
     // Stretches [from, to] along the route to refine, merged where they
     // overlap, each with its crossings.
     let total = arc_len(&r.points);
+    // (Looking for narrow passages: only the part under way, not the legs
+    // joining an end that was off the water to it.)
+    let leg = |i: usize| (r.points[i + 1][0] - r.points[i][0]).hypot(r.points[i + 1][1] - r.points[i][1]);
+    let n = r.points.len();
+    let ends = prefs.narrow && n > 3;
+    let lo = if ends && r.snapped.0 { leg(0) } else { 0.0 };
+    let hi = if ends && r.snapped.1 { total - leg(n - 2) } else { total };
     let mut groups: Vec<(f64, f64, Vec<Crossing>)> = Vec::new();
     for c in crossings {
         let (s0, s1) = (arc_pos(&r.points, c.from), arc_pos(&r.points, c.to));
-        let sa = (s0.min(s1) - REFINE_MARGIN_K * unit).max(0.0);
-        let sb = (s0.max(s1) + REFINE_MARGIN_K * unit).min(total);
+        let sa = (s0.min(s1) - REFINE_MARGIN_K * unit).max(lo);
+        let sb = (s0.max(s1) + REFINE_MARGIN_K * unit).min(hi).max(sa);
         match groups.last_mut() {
             Some(g) if sa <= g.1 => {
                 g.1 = g.1.max(sb);
@@ -1030,8 +1844,9 @@ fn refine(grid: &DepthGrid, mut r: Route, prefs: Prefs) -> Route {
         let (pa, ia) = point_at(&r.points, sa);
         let (pb, ib) = point_at(&r.points, sb);
         let refined = (|| {
-            // Tiles around the stretch, ~40 m beyond it.
-            let pad = 2.0 * unit;
+            // Tiles around the stretch, ~40 m beyond it (~150 m for the
+            // outlines, which are only looked at that far).
+            let pad = if mesh { 8.0 } else { 2.0 } * unit;
             let pts = std::iter::once(pa).chain(r.points[ia + 1..=ib].iter().copied()).chain(std::iter::once(pb));
             let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
             for p in pts {
@@ -1049,12 +1864,48 @@ fn refine(grid: &DepthGrid, mut r: Route, prefs: Prefs) -> Route {
             if w * h > REFINE_MAX_TILES {
                 return None;
             }
-            let fine = make(t0, w, h, FINE_CELLS)?;
-            let f = plan_grid(&fine, pa, pb, fine_prefs).ok()?;
-            (len(&f.crossings) <= len(&cs) + 1e-9).then_some(f)
+            if mesh {
+                // Rocks and wrecks keep the width they have on the normal
+                // grid: half a cell around them.
+                let half = TILE / CELLS as f64 / 2.0;
+                let shapes = (grid.shapes.as_ref()?)(t0, w, h)?;
+                let ask = crate::mesh::Ask {
+                    need: depth_code(prefs.min_depth).max(1),
+                    min_width: prefs.min_width.max(0.0),
+                    // Half the width asked for, and the shore margin up to
+                    // a cell of the normal grid: more would hold the path to
+                    // the middle of every triangle edge in open water too,
+                    // which is no smoother and can lead past the end.
+                    margin: (prefs.shore_cells as f64 * grid.cs()).min(2.0 * half).max(prefs.min_width / 2.0),
+                    hazard_r: half,
+                    // About a metre.
+                    mark_r: half / 5.0,
+                    snap: 4.0 * half,
+                };
+                let p = crate::mesh::passage(&shapes, pa, pb, lo, hi, &ask);
+                if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+                    let widest = crate::mesh::widest(&shapes, pa, pb, lo, hi, &ask);
+                    eprintln!("  outlines: passage {} (width {:?}), widest way {:?} world units", if p.is_some() { "found" } else { "not found" }, p.as_ref().map(|p| p.width), widest);
+                }
+                let p = p?;
+                if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+                    eprintln!("  outlines path {:?}", p.points.iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect::<Vec<_>>());
+                }
+                let f = Route { points: p.points, expanded: 0, snapped: (false, false), on_waterway: 0.0, locks: Vec::new(), crossings: Vec::new(), narrow: Vec::new(), close: Vec::new(), used: Vec::new() };
+                return Some((f, Some(p.width)));
+            }
+            let fine = (grid.refine.as_ref()?)(t0, w, h, FINE_CELLS)?;
+            let f = plan_grid(&fine, pa, pb, fine_prefs, &Opened::new(), None).ok()?;
+            (len(&f.crossings) <= len(&cs) + 1e-9).then_some((f, None))
         })();
         match refined {
-            Some(f) => {
+            Some((f, width)) => {
+                if let Some(w) = width {
+                    widths.extend(cs.iter().map(|c| (c.from, w)));
+                }
+                if f.crossings.is_empty() {
+                    proven.extend(line_cells(grid, &f.points));
+                }
                 let mut pts: Vec<[f64; 2]> = r.points[..=ia].to_vec();
                 pts.extend_from_slice(&f.points);
                 pts.extend_from_slice(&r.points[ib + 1..]);
@@ -1068,7 +1919,7 @@ fn refine(grid: &DepthGrid, mut r: Route, prefs: Prefs) -> Route {
     }
     kept.reverse();
     r.crossings = kept;
-    r
+    (r, proven, widths)
 }
 
 /// Length of a polyline.
@@ -1108,8 +1959,10 @@ fn point_at(pts: &[[f64; 2]], s: f64) -> ([f64; 2], usize) {
     (pts[0], 0)
 }
 
-/// `plan` on one grid, without refining.
-fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<Route, String> {
+/// `plan` on one grid, without refining. With `banned`, a search for narrow
+/// passages instead: through water and candidate cells other than those,
+/// with the candidate stretches listed as crossings (and no fallback).
+fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs, open: &Opened, banned: Option<&Opened>) -> Result<Route, String> {
     let (ca, cb) = (grid.cell_of(a), grid.cell_of(b));
     let k = grid.k();
     let inside = |c: (i64, i64)| c.0 >= 0 && c.1 >= 0 && c.0 < grid.width() && c.1 < grid.height();
@@ -1127,22 +1980,68 @@ fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result
         (ca.0.max(cb.0) + pad + 1).min(grid.width()),
         (ca.1.max(cb.1) + pad + 1).min(grid.height()),
     );
+    let fits = |r: (i64, i64, i64, i64)| (r.2 - r.0) as usize * (r.3 - r.1) as usize <= MAX_CELLS;
+    let need = depth_code(prefs.min_depth).max(1);
+    // Water joins A and B somewhere in the whole grid (once checked).
+    let mut joined: Option<bool> = None;
     let mut last_err = String::new();
     for (x0, y0, x1, y1) in [near, full] {
-        if (x1 - x0) as usize * (y1 - y0) as usize > MAX_CELLS {
+        if !fits((x0, y0, x1, y1)) {
             if last_err.is_empty() {
                 last_err = "Points too far apart for the planner".into();
             }
             break;
         }
-        for cross in [false, true] {
-            let win = Window::new(grid, x0, y0, x1, y1, prefs, cross);
-            // ~1 km search radius for moving a point off land into the water.
-            let sa = win.nearest_ok(win.local(ca), 50 * k as i32).ok_or("No navigable water near A at this depth")?;
-            let sb = win.nearest_ok(win.local(cb), 50 * k as i32).ok_or("No navigable water near B at this depth")?;
-            match win.search(sa, sb) {
+        let is_full = (x0, y0, x1, y1) == full;
+        // The window doesn't depend on the fallback flag: build it once.
+        let timing = std::env::var_os("RUSTCPN_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        let mut win = Window::new(grid, x0, y0, x1, y1, prefs, open);
+        win.banned = banned;
+        let t_window = t0.elapsed();
+        // ~1 km search radius for moving a point off land into the water.
+        let sa = win.nearest_ok(win.local(ca), 50 * k as i32).ok_or("No navigable water near A at this depth")?;
+        let sb = win.nearest_ok(win.local(cb), 50 * k as i32).ok_or("No navigable water near B at this depth")?;
+        let passes: &[bool] = if banned.is_some() { &[false] } else { &[false, true] };
+        for &cross in passes {
+            win.cross = cross;
+            // A search that fails does so by exhausting all the water it
+            // can reach: rule that out with a flood fill first.
+            if !cross && (joined == Some(false) || !win.connected(sa, sb)) {
+                last_err = NO_ROUTE.into();
+                if !is_full && joined.is_none() && fits(full) {
+                    let g = |c: (i32, i32)| (c.0 as i64 + win.x0, c.1 as i64 + win.y0);
+                    joined = Some(grid.water_connected(g(sa), g(sb), need, open, banned));
+                }
+                if joined == Some(true) {
+                    // A water route goes outside this window: look for it
+                    // before settling for crossings in here.
+                    break;
+                }
+                continue;
+            }
+            let t1 = std::time::Instant::now();
+            let coarse = win.coarse(sb);
+            let t_coarse = t1.elapsed();
+            let t2 = std::time::Instant::now();
+            let found = win.search(sa, sb, &coarse);
+            let t_search = t2.elapsed();
+            match found {
                 Ok((cells, costs, expanded)) => {
+                    let t3 = std::time::Instant::now();
                     let path = smooth(&win, &cells, &costs);
+                    if timing {
+                        eprintln!(
+                            "  timing: window {}x{} {:.0} ms, heuristic {:.0} ms, search {:.0} ms ({expanded} nodes, {} on the path), smoothing {:.0} ms",
+                            win.w,
+                            win.h,
+                            t_window.as_secs_f64() * 1e3,
+                            t_coarse.as_secs_f64() * 1e3,
+                            t_search.as_secs_f64() * 1e3,
+                            cells.len(),
+                            t3.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
                     let world = |c: (i32, i32)| grid.center_of((c.0 as i64 + win.x0, c.1 as i64 + win.y0));
                     let snapped = (win.local(ca) != sa, win.local(cb) != sb);
                     let mut points = vec![a];
@@ -1167,18 +2066,28 @@ fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result
                         }
                         last = id;
                     }
-                    let crossings = if cross { crossings(&win, &path) } else { Vec::new() };
+                    let mut used = Vec::new();
+                    let crossings = if cross {
+                        crossings_of(&win, &path, |x, y| !win.water(x, y), &mut used)
+                    } else if banned.is_some() {
+                        // Only the candidates: a blocked cell the path
+                        // merely clips is no guess to check.
+                        crossings_of(&win, &path, |x, y| !win.water(x, y) && win.maybe_at(x, y), &mut used)
+                    } else {
+                        Vec::new()
+                    };
                     let longest = crossings.iter().map(|c| (c.to[0] - c.from[0]).hypot(c.to[1] - c.from[1])).fold(0.0, f64::max);
-                    if longest / grid.cs() > (MAX_CROSS_K as i64 * k) as f64 {
+                    if cross && longest / grid.cs() > (MAX_CROSS_K as i64 * k) as f64 {
                         last_err = NO_ROUTE.into();
                         continue;
                     }
-                    return Ok(Route { points, expanded, snapped, on_waterway, locks, crossings });
+                    let narrow = if prefs.narrow { crossings_of(&win, &path, |x, y| win.opened(x, y), &mut Vec::new()) } else { Vec::new() };
+                    return Ok(Route { points, expanded, snapped, on_waterway, locks, crossings, narrow, close: Vec::new(), used });
                 }
                 Err(e) => last_err = e,
             }
         }
-        if (x0, y0, x1, y1) == full {
+        if is_full || (banned.is_some() && joined == Some(false)) {
             break;
         }
     }
@@ -1187,14 +2096,16 @@ fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result
 
 /// Stretches of a (fallback) path through cells that are not navigable at
 /// the asked depth, including squeezing diagonally past a blocked corner.
-fn crossings(win: &Window, path: &[(i32, i32)]) -> Vec<Crossing> {
+/// `blocked_at` says which cells those are; they are added to `used` (grid
+/// cells).
+fn crossings_of(win: &Window, path: &[(i32, i32)], blocked_at: impl Fn(i32, i32) -> bool, used: &mut Vec<(i64, i64)>) -> Vec<Crossing> {
     let world = |c: (i32, i32)| win.grid.center_of((c.0 as i64 + win.x0, c.1 as i64 + win.y0));
     let mut out: Vec<Crossing> = Vec::new();
     // The crossing being walked: (first cell, last cell, land, shallowest depth code).
     let mut cur: Option<((i32, i32), (i32, i32), bool, u8)> = None;
     let mut end = |cur: &mut Option<((i32, i32), (i32, i32), bool, u8)>| {
         if let Some((f, t, land, d)) = cur.take() {
-            out.push(Crossing { from: world(f), to: world(t), land, depth_m: (d != u8::MAX).then(|| (d - 1) as f64 / 2.0) });
+            out.push(Crossing { from: world(f), to: world(t), land, depth_m: (d != u8::MAX).then(|| (d - 1) as f64 / 2.0), width: None });
         }
     };
     let mut last: Option<(i32, i32)> = None;
@@ -1210,10 +2121,10 @@ fn crossings(win: &Window, path: &[(i32, i32)]) -> Vec<Crossing> {
             let mut blocked: Vec<(i32, i32)> = Vec::new();
             if let Some(l) = last {
                 if l.0 != c.0 && l.1 != c.1 {
-                    blocked.extend([(c.0, l.1), (l.0, c.1)].into_iter().filter(|s| !win.water(s.0, s.1)));
+                    blocked.extend([(c.0, l.1), (l.0, c.1)].into_iter().filter(|s| blocked_at(s.0, s.1)));
                 }
             }
-            if !win.water(c.0, c.1) {
+            if blocked_at(c.0, c.1) {
                 blocked.push(c);
             }
             last = Some(c);
@@ -1221,6 +2132,7 @@ fn crossings(win: &Window, path: &[(i32, i32)]) -> Vec<Crossing> {
                 end(&mut cur);
                 continue;
             }
+            used.extend(blocked.iter().map(|&(x, y)| (x as i64 + win.x0, y as i64 + win.y0)));
             let e = cur.get_or_insert((blocked[0], c, false, u8::MAX));
             e.1 = c;
             for &(x, y) in &blocked {
@@ -1289,7 +2201,7 @@ fn smooth(win: &Window, cells: &[(i32, i32)], g: &[f32]) -> Vec<(i32, i32)> {
     // the stretch it replaces, and the slack only applies to the rest: with
     // crossings in the stretch, a few percent would buy whole extra cells.
     let mut px = vec![0.0f32; cells.len()];
-    if win.cross {
+    if win.cross || win.banned.is_some() {
         for k in 1..cells.len() {
             px[k] = px[k - 1] + win.line_cost(cells[k - 1], cells[k]).map_or(0.0, |l| l.3);
         }
@@ -1403,7 +2315,7 @@ fn simplify(win: &Window, pts: &[(i32, i32)]) -> Vec<(i32, i32)> {
 mod tests {
     use super::*;
 
-    const DEEP: Prefs = Prefs { min_depth: 2.0, shore_cells: 4.0, waterway: WATERWAY, waterway_factor: 0.7, slack: 1.03, pref_depth: 0.0, lock_cost: 0.0 };
+    const DEEP: Prefs = Prefs { min_depth: 2.0, shore_cells: 4.0, waterway: WATERWAY, waterway_factor: 0.7, slack: 1.03, pref_depth: 0.0, lock_cost: 0.0, narrow: false, min_width: 0.0 };
 
     #[test]
     fn prefers_deeper_water() {
@@ -1514,6 +2426,306 @@ mod tests {
         // It passes the wall in the gap.
         let fc = DepthGrid::cell_size() / 4.0;
         assert!(r.points.iter().any(|p| (p[1] / fc - 162.0).abs() < 4.0), "{:?}", r.points);
+    }
+
+    #[test]
+    fn replans_once_passage_proven() {
+        // Wall 1 has a gap only the finer grid shows; wall 2, nearer B, is
+        // solid but for a far-off opening. Planned as a fallback the route
+        // crosses both (wall 2 is cheaper to cross than to go round); once
+        // the finer grid proves wall 1's gap, the route is planned again
+        // and goes round wall 2 with no crossing.
+        let c = DepthGrid::cell_size();
+        // Tile `ty` of a 1×2-tile grid of `n` cells per tile side; wall 2
+        // runs down to row 240 of 256 (normal cells).
+        let walls = |n: usize, ty: usize, gap: Option<(usize, usize)>| {
+            let mut t = TileRaster::with_cells(n);
+            t.cells.fill(depth_code(10.0));
+            let s = n / CELLS;
+            for y in 0..n {
+                let gy = ty * n + y;
+                for x in 60 * s..62 * s {
+                    if !gap.is_some_and(|(g0, g1)| gy >= g0 && gy < g1) {
+                        t.cells[y * n + x] = 0;
+                    }
+                }
+                if gy < 240 * s {
+                    for x in 90 * s..92 * s {
+                        t.cells[y * n + x] = 0;
+                    }
+                }
+            }
+            t
+        };
+        let mut g = DepthGrid::new(1, 2, (0..2).map(|ty| ((0, ty), walls(CELLS, ty, None))).collect());
+        g.refine = Some(Box::new(move |t0, w, h, n| {
+            let tiles = (0..h).map(|dy| ((0, dy), walls(n, t0.1 as usize + dy, Some((160, 164))))).collect();
+            Some(DepthGrid::with_cells(w, h, n, t0, tiles))
+        }));
+        let (a, b) = ([30.5 * c, 40.5 * c], [110.5 * c, 40.5 * c]);
+        let r = plan(&g, a, b, Prefs::shortest(1.0)).expect("route");
+        assert!(r.crossings.is_empty(), "{} crossings", r.crossings.len());
+        // Through wall 1's gap, and round wall 2 by its opening.
+        assert!(r.points.iter().any(|p| (p[1] / c - 40.5).abs() < 2.0 && (p[0] / c) < 70.0), "{:?}", r.points);
+        assert!(r.points.iter().any(|p| p[1] / c > 238.0), "{:?}", r.points);
+    }
+
+    /// 1×2 tiles of 10 m water with a wall (columns 60–61) down to row 240,
+    /// open below. On the finer grid the wall has a gap at row 40. The wall
+    /// cells of the rows in `cand` are marked as candidates.
+    /// One tile of deep water with buoys at `marks` (in cells) and the
+    /// cells in `shoal` too shallow.
+    fn buoyed(marks: &[[f64; 2]], shoal: &[(usize, usize)]) -> DepthGrid {
+        let mut t = TileRaster::new();
+        t.cells.fill(depth_code(10.0));
+        for &(x, y) in shoal {
+            t.cells[y * CELLS + x] = depth_code(0.5);
+        }
+        t.marks = marks.iter().map(|m| [(m[0] / CELLS as f64) as f32, (m[1] / CELLS as f64) as f32]).collect();
+        DepthGrid::new(1, 1, vec![((0, 0), t)])
+    }
+
+    /// How close `r` passes point `m` (both in cells here).
+    fn passes(r: &Route, m: [f64; 2]) -> f64 {
+        let c = DepthGrid::cell_size();
+        r.points.windows(2).map(|w| seg_dist([m[0] * c, m[1] * c], w[0], w[1])).fold(f64::MAX, f64::min) / c
+    }
+
+    #[test]
+    fn route_keeps_off_a_buoy() {
+        let c = DepthGrid::cell_size();
+        let (a, b) = ([20.5 * c, 60.5 * c], [100.5 * c, 60.5 * c]);
+        // Open water: the route is the straight line…
+        let r = plan(&buoyed(&[], &[]), a, b, Prefs::shortest(2.0)).unwrap();
+        assert_eq!(r.points, vec![a, b]);
+        // …also with a buoy well off it, or one at its very start or end
+        // (a mooring is somewhere to go)…
+        for m in [[60.0, 63.0], [20.7, 60.5], [100.4, 60.2]] {
+            let r = plan(&buoyed(&[m], &[]), a, b, Prefs::shortest(2.0)).unwrap();
+            assert_eq!(r.points, vec![a, b], "{m:?}");
+            assert!(r.close.is_empty());
+        }
+        // …but round one in its way, on the side it already passed it,
+        // a cell off, and barely longer for it.
+        for (m, north) in [([60.0, 60.5], false), ([60.0, 60.7], true), ([47.3, 60.4], false), ([60.0, 61.2], true)] {
+            let r = plan(&buoyed(&[m], &[]), a, b, Prefs::shortest(2.0)).unwrap();
+            let d = passes(&r, m);
+            assert!((0.9..=1.01).contains(&d), "{m:?}: passes {d} cells off");
+            assert_eq!(r.points.len(), 3, "{m:?}: {:?}", r.points);
+            assert_eq!(r.points[1][1] < m[1] * c, north, "{m:?}: side");
+            assert!(r.close.is_empty());
+            let len: f64 = r.points.windows(2).map(|w| (w[0][0] - w[1][0]).hypot(w[0][1] - w[1][1])).sum();
+            assert!(len < 80.1 * c, "{m:?}: {} cells long", len / c);
+        }
+    }
+
+    #[test]
+    fn route_passes_between_a_pair_of_buoys() {
+        let c = DepthGrid::cell_size();
+        let (a, b) = ([20.5 * c, 60.5 * c], [100.5 * c, 60.5 * c]);
+        // Two buoys across the route, which would pass right by one: it
+        // goes between them, a cell off each if they stand that far apart,
+        // else down the middle…
+        for gap in [3.0, 2.2, 1.2] {
+            let (n, s) = ([60.0, 60.3], [60.0, 60.3 + gap]);
+            let r = plan(&buoyed(&[n, s], &[]), a, b, Prefs::shortest(2.0)).unwrap();
+            let y = r.points.iter().find(|p| p[0] > 59.0 * c && p[0] < 61.0 * c).expect("a corner at the pair")[1] / c;
+            assert!(y > n[1] && y < s[1], "{gap}: between ({y})");
+            let keep = (gap / 2.0).min(1.0);
+            for m in [n, s] {
+                assert!(passes(&r, m) >= 0.9 * keep, "{gap}: passes {} cells off", passes(&r, m));
+            }
+            assert!(r.close.is_empty(), "{gap}");
+        }
+        // …and says so if that is very close.
+        let (n, s) = ([60.0, 60.3], [60.0, 60.9]);
+        let r = plan(&buoyed(&[n, s], &[]), a, b, Prefs::shortest(2.0)).unwrap();
+        assert!((passes(&r, n) - 0.3).abs() < 0.05 && (passes(&r, s) - 0.3).abs() < 0.05);
+        assert_eq!(r.close.len(), 2);
+    }
+
+    #[test]
+    fn route_passes_a_buoy_on_the_side_with_water() {
+        let c = DepthGrid::cell_size();
+        // A buoy at the edge of a shoal, the route passing it on the shoal
+        // side (close, but in water deep enough): it is moved to the
+        // other side, not onto the shoal.
+        let (a, b) = ([20.5 * c, 60.3 * c], [100.5 * c, 60.3 * c]);
+        let m = [60.0, 60.5];
+        let shoal: Vec<(usize, usize)> = (55..66).flat_map(|x| (56..60).map(move |y| (x, y))).collect();
+        let g = buoyed(&[m], &shoal);
+        let r = plan(&g, a, b, Prefs::shortest(2.0)).unwrap();
+        assert!(passes(&r, m) >= 0.9, "passes {} cells off", passes(&r, m));
+        assert!(r.points.iter().all(|p| p[1] >= 60.0 * c), "south of the shoal: {:?}", r.points);
+        assert!(r.points.iter().any(|p| p[1] > m[1] * c), "and of the buoy");
+        // Shoal on both sides, a cell's width of water between: no room
+        // to move. The route stays, and the buoy is listed.
+        let both: Vec<(usize, usize)> = shoal.iter().copied().chain((55..66).flat_map(|x| (61..65).map(move |y| (x, y)))).collect();
+        let r = plan(&buoyed(&[m], &both), a, b, Prefs::shortest(2.0)).unwrap();
+        assert!(r.points.iter().all(|p| p[1] >= 60.0 * c && p[1] < 61.0 * c), "in the channel: {:?}", r.points);
+        assert_eq!(r.close.len(), 1);
+        assert!(r.close[0].1 < 0.25 * c);
+    }
+
+    /// Two tiles of deep water with a wall of land two cells thick down
+    /// column 60 to row 240, solid on the grid; cells of it in the rows
+    /// `cand` are candidates for a narrow passage. In the chart's outlines
+    /// the wall has a gap `gap` wide (world units) about the middle of
+    /// row 40, if any.
+    fn narrow_grid(cand: &'static [usize], gap: Option<f64>) -> DepthGrid {
+        let c = DepthGrid::cell_size();
+        let tile = |ty: usize| {
+            let mut t = TileRaster::new();
+            t.cells.fill(depth_code(10.0));
+            for y in 0..CELLS {
+                let gy = ty * CELLS + y;
+                if gy < 240 {
+                    for x in 60..62 {
+                        t.cells[y * CELLS + x] = 0;
+                        if cand.contains(&gy) {
+                            t.mark(y * CELLS + x);
+                        }
+                    }
+                }
+            }
+            t
+        };
+        let mut g = DepthGrid::new(1, 2, (0..2).map(|ty| ((0, ty), tile(ty))).collect());
+        g.shapes = Some(Box::new(move |t0, w, h| {
+            let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]];
+            let land = match gap {
+                Some(gap) => vec![rect(60.0 * c, -c, 62.0 * c, 40.5 * c - gap / 2.0), rect(60.0 * c, 40.5 * c + gap / 2.0, 62.0 * c, 240.0 * c)],
+                None => vec![rect(60.0 * c, -c, 62.0 * c, 240.0 * c)],
+            };
+            let tiles = (0..h as i64)
+                .map(|dy| {
+                    let o = [t0.0 as f64 * TILE, (t0.1 + dy) as f64 * TILE];
+                    crate::mesh::Shapes {
+                        min: o,
+                        max: [o[0] + w as f64 * TILE, o[1] + TILE],
+                        areas: vec![(depth_code(10.0), rect(o[0], o[1], o[0] + TILE, o[1] + TILE))],
+                        land: land.clone(),
+                        walls: Vec::new(),
+                        hazards: Vec::new(),
+                        marks: Vec::new(),
+                        water: false,
+                    }
+                })
+                .collect();
+            Some(tiles)
+        }));
+        g
+    }
+
+    #[test]
+    fn narrow_passage_found_when_asked() {
+        // A detour exists (round the wall's end), so the planner as it was
+        // never looks at the wall. Asked to look for narrow passages, it
+        // tries the candidate cells, finds the gap in the chart's outlines
+        // and goes through it.
+        let c = DepthGrid::cell_size();
+        let g = narrow_grid(&[40], Some(c));
+        assert!(g.candidate(60, 40) && !g.candidate(60, 41) && !g.candidate(59, 40));
+        let (a, b) = ([30.5 * c, 40.5 * c], [90.5 * c, 40.5 * c]);
+        let round = plan(&g, a, b, Prefs::shortest(1.0)).expect("route");
+        assert!(round.crossings.is_empty() && round.narrow.is_empty());
+        assert!(round.points.iter().any(|p| p[1] / c > 238.0), "{:?}", round.points);
+        let r = plan(&g, a, b, Prefs { narrow: true, ..Prefs::shortest(1.0) }).expect("route");
+        assert!(r.crossings.is_empty(), "{} crossings", r.crossings.len());
+        assert_eq!(r.narrow.len(), 1);
+        assert!(r.points.iter().all(|p| p[1] / c < 60.0), "{:?}", r.points);
+        assert!(length(&r) < 0.25 * length(&round));
+        // The gap is row 40 (quarter rows 160 to 163): the route passes
+        // the wall inside it.
+        let fc = c / 4.0;
+        let at_wall: Vec<f64> = r.points.windows(2).filter(|w| (w[0][0] / c - 61.0) * (w[1][0] / c - 61.0) <= 0.0).map(|w| {
+            let t = (61.0 * c - w[0][0]) / (w[1][0] - w[0][0]).abs().max(1e-9) * (w[1][0] - w[0][0]).signum();
+            (w[0][1] + (w[1][1] - w[0][1]) * t) / fc
+        }).collect();
+        assert!(at_wall.len() == 1 && (160.0..164.0).contains(&at_wall[0]), "{at_wall:?} {:?}", r.points);
+        // Found once, it is remembered: the same again.
+        let again = plan(&g, a, b, Prefs { narrow: true, ..Prefs::shortest(1.0) }).expect("route");
+        assert!((length(&again) - length(&r)).abs() < 1e-6 && again.narrow.len() == 1);
+        // And the planner without it is as before.
+        let off = plan(&g, a, b, Prefs::shortest(1.0)).expect("route");
+        assert_eq!(off.points, round.points);
+        // Both at once: the route through the gap, and the way round as
+        // the alternative.
+        let (main, alt) = plan_both(&g, a, b, Prefs::shortest(1.0)).expect("routes");
+        assert_eq!(main.points, r.points);
+        assert_eq!(alt.expect("an alternative").points, round.points);
+    }
+
+    #[test]
+    fn narrow_candidate_disproven() {
+        // Candidate cells with no gap behind them in the outlines: the
+        // route is the same as without looking.
+        let c = DepthGrid::cell_size();
+        let g = narrow_grid(&[40, 41, 100], None);
+        let (a, b) = ([30.5 * c, 40.5 * c], [90.5 * c, 40.5 * c]);
+        let round = plan(&g, a, b, Prefs::shortest(1.0)).expect("route");
+        let r = plan(&g, a, b, Prefs { narrow: true, ..Prefs::shortest(1.0) }).expect("route");
+        assert!(r.crossings.is_empty() && r.narrow.is_empty());
+        assert_eq!(r.points, round.points);
+        // One route, then, and no alternative.
+        let (main, alt) = plan_both(&g, a, b, Prefs::shortest(1.0)).expect("routes");
+        assert_eq!(main.points, round.points);
+        assert!(alt.is_none());
+    }
+
+    #[test]
+    fn narrow_wrong_candidate_then_right_one() {
+        // The candidate nearest the straight line (row 100) is solid in the
+        // outlines; the one at row 40 has the gap: that one is opened and
+        // used.
+        let c = DepthGrid::cell_size();
+        let g = narrow_grid(&[40, 100], Some(c));
+        let (a, b) = ([30.5 * c, 100.5 * c], [90.5 * c, 100.5 * c]);
+        let r = plan(&g, a, b, Prefs { narrow: true, ..Prefs::shortest(1.0) }).expect("route");
+        assert!(r.crossings.is_empty(), "{} crossings", r.crossings.len());
+        assert_eq!(r.narrow.len(), 1);
+        assert!(r.points.iter().any(|p| (p[1] / c - 40.5).abs() < 1.5), "{:?}", r.points);
+        assert!(r.points.iter().all(|p| p[1] / c < 120.0), "{:?}", r.points);
+    }
+
+    #[test]
+    fn narrow_passage_checked_on_outlines() {
+        // The wall with a gap 0.8 of a cell wide at row 40: it is found,
+        // measured, and used only by a boat it is wide enough for.
+        let c = DepthGrid::cell_size();
+        let gap = 0.8 * c;
+        let g = narrow_grid(&[40], Some(gap));
+        let (a, b) = ([30.5 * c, 40.5 * c], [90.5 * c, 40.5 * c]);
+        let p = Prefs { narrow: true, min_width: 0.5 * c, ..Prefs::shortest(1.0) };
+        let r = plan(&g, a, b, p).expect("route");
+        assert!(r.crossings.is_empty(), "{} crossings", r.crossings.len());
+        assert_eq!(r.narrow.len(), 1);
+        let w = r.narrow[0].width.expect("width");
+        assert!((w - gap).abs() < 0.01, "{w} for {gap}");
+        assert!(r.points.iter().all(|p| p[1] / c < 60.0), "{:?}", r.points);
+        // Through the gap itself: between the two pieces of land.
+        for x in [60.0, 61.0, 62.0] {
+            let ys: Vec<f64> = r.points.windows(2).filter(|s| (s[0][0] / c - x) * (s[1][0] / c - x) <= 0.0 && s[0][0] != s[1][0]).map(|s| (s[0][1] + (s[1][1] - s[0][1]) * (x * c - s[0][0]) / (s[1][0] - s[0][0])) / c).collect();
+            assert!(ys.len() == 1 && (ys[0] - 40.5).abs() <= 0.4 + 1e-9, "{ys:?} at {x}: {:?}", r.points);
+        }
+        // A boat needing a whole cell's width goes round, as without.
+        let round = plan(&g, a, b, Prefs::shortest(1.0)).expect("route");
+        let wide = plan(&g, a, b, Prefs { min_width: c, ..p }).expect("route");
+        assert!(wide.narrow.is_empty() && wide.crossings.is_empty());
+        assert_eq!(wide.points, round.points);
+    }
+
+    #[test]
+    fn raster_trace() {
+        // A line through the corner of a cell marks it, though its centre
+        // is nowhere near; pieces along the tile's edge are left out.
+        let step = EXT / CELLS as f32;
+        let mut t = TileRaster::new();
+        t.trace(&[[0.0, 0.0], [EXT, 0.0], [EXT, 3.9 * step], [1.1 * step, 0.1 * step]], false, |c| *c = 1);
+        assert_eq!(t.cells[0], 0);
+        assert_eq!(t.cells[1], 1);
+        assert_eq!(t.cells[3 * CELLS + CELLS - 1], 1);
+        assert_eq!(t.cells[CELLS - 1], 0);
     }
 
     #[test]
@@ -1635,6 +2847,63 @@ mod tests {
         let k = SCALE as f32;
         let (none, small, big) = (off(0.0), off(4.0 * k), off(15.0 * k));
         assert!(none < small && small < big, "{none} {small} {big}");
+    }
+
+    #[test]
+    fn clearance_strips_match_whole() {
+        // Scattered land over more rows than a strip, with a wide margin:
+        // the clearance built in strips equals one pass over the whole.
+        let tiles: Vec<_> = (0..3)
+            .map(|ty| {
+                let mut t = TileRaster::new();
+                t.cells.fill(depth_code(10.0));
+                for (i, c) in t.cells.iter_mut().enumerate() {
+                    if (i * 7919 + ty * 104729) % 997 < 3 {
+                        *c = 0;
+                    }
+                }
+                ((0, ty), t)
+            })
+            .collect();
+        let g = DepthGrid::new(1, 3, tiles);
+        let p = Prefs { shore_cells: 40.0, ..DEEP };
+        let (w, h) = (g.width(), g.height());
+        assert!(h as usize > STRIP);
+        let none = Opened::new();
+        let win = Window::new(&g, 0, 0, w, h, p, &none);
+        let cap = (40.0f32 * 3.0) as u8 + 4;
+        let mut d: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| if g.at(x, y) & DEPTH >= depth_code(2.0) { cap } else { 0 }).collect();
+        chamfer(&mut d, w as usize, h as usize);
+        assert!(win.clear == d);
+    }
+
+    #[test]
+    fn water_route_beyond_window_beats_crossing() {
+        // A thin wall between A and B whose only gap lies outside the
+        // window first searched around them: the route goes round by the
+        // gap rather than crossing the wall.
+        let tiles: Vec<_> = (0..6)
+            .flat_map(|ty| (0..3).map(move |tx| (tx, ty)))
+            .map(|(tx, ty)| {
+                let mut t = TileRaster::new();
+                t.cells.fill(depth_code(10.0));
+                if tx == 1 {
+                    for y in 0..CELLS {
+                        if ty * CELLS + y < 700 {
+                            t.cells[y * CELLS + 72] = 0;
+                            t.cells[y * CELLS + 73] = 0;
+                        }
+                    }
+                }
+                ((tx, ty), t)
+            })
+            .collect();
+        let g = DepthGrid::new(3, 6, tiles);
+        let c = DepthGrid::cell_size();
+        let (a, b) = ([100.5 * c, 64.5 * c], [300.5 * c, 64.5 * c]);
+        let r = plan(&g, a, b, Prefs::shortest(2.0)).expect("route");
+        assert!(r.crossings.is_empty(), "{} crossings", r.crossings.len());
+        assert!(r.points.iter().any(|p| p[1] / c > 690.0), "{:?}", r.points);
     }
 
     #[test]
