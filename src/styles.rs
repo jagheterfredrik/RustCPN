@@ -37,11 +37,7 @@ impl StyleInfo {
             .map(|f| f.trim_end_matches(".json").to_string())
             .filter(|d| !d.is_empty());
         // "https://…/sprite/light/sprite" → "light"
-        let theme = v
-            .get("sprite")
-            .and_then(|s| s.as_str())
-            .and_then(|s| s.trim_end_matches('/').rsplit('/').nth(1))
-            .map(str::to_string);
+        let theme = v.get("sprite").and_then(|s| s.as_str()).and_then(|s| s.trim_end_matches('/').rsplit('/').nth(1)).map(str::to_string);
         Some(StyleInfo { path: path.to_path_buf(), name: name.unwrap_or(file), dataset, theme })
     }
 
@@ -61,8 +57,7 @@ impl StyleInfo {
 /// The day styles in `dir`, sorted by file name.
 pub fn find(dir: &Path) -> Vec<StyleInfo> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> =
-        rd.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+    let mut paths: Vec<PathBuf> = rd.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
     paths.sort();
     paths.iter().filter_map(|p| StyleInfo::read(p)).filter(StyleInfo::is_day).collect()
 }

@@ -96,12 +96,7 @@ impl Engine {
         let c = ctx.clone();
         host!("HostFeatureGetSimpleAttribute", (String, String, String), move |lua, (id, path, code): (String, String, String)| {
             let b = c.borrow();
-            let vals = b
-                .as_ref()
-                .and_then(|t| t.feats.get(fid(&id)))
-                .and_then(|f| f.attrs.get(&(path, code)))
-                .cloned()
-                .unwrap_or_default();
+            let vals = b.as_ref().and_then(|t| t.feats.get(fid(&id))).and_then(|f| f.attrs.get(&(path, code))).cloned().unwrap_or_default();
             lua.create_sequence_from(vals)
         });
         let c = ctx.clone();
@@ -151,11 +146,9 @@ impl Engine {
             }
             lua.create_sequence_from(ids)
         });
-        for name in [
-            "HostFeatureGetAssociatedInformationIDs",
-            "HostSpatialGetAssociatedInformationIDs",
-            "HostInformationTypeGetSimpleAttribute",
-        ] {
+        for name in
+            ["HostFeatureGetAssociatedInformationIDs", "HostSpatialGetAssociatedInformationIDs", "HostInformationTypeGetSimpleAttribute"]
+        {
             g.set(name, lua.create_function(|lua, _: MultiValue| lua.create_table())?)?;
         }
         g.set("HostInformationTypeGetCode", lua.create_function(|_, _: MultiValue| Ok(LV::Nil))?)?;
@@ -216,7 +209,7 @@ impl Engine {
             }
             Ok(true)
         });
-        let trace = std::env::var_os("RUSTCPN_S101_TRACE").is_some();
+        let trace = crate::debug::debug().s101_trace;
         let e = errors.clone();
         host!("HostDebuggerEntry", MultiValue, move |_, args: MultiValue| {
             let mut it = args.iter();

@@ -5,13 +5,20 @@ struct Globals {
     zoom: f32,            // web-map zoom level equivalent
     dpr: f32,             // device pixel ratio
     night: f32,           // 1.0 = night sprite sheet
+    rot: vec2<f32>,       // cos, sin of the bearing at the top of the screen
+    _pad: vec2<f32>,
     palette: array<vec4<f32>, 256>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 
+// A world direction turned to the screen (the chart turned by -bearing).
+fn turn(v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(v.x * g.rot.x + v.y * g.rot.y, v.y * g.rot.x - v.x * g.rot.y);
+}
+
 fn world_to_px(p: vec2<f32>) -> vec2<f32> {
-    return (p - g.center) * g.scale;
+    return turn((p - g.center) * g.scale);
 }
 
 // Physical-pixel offset from screen centre (y down) to clip space.
@@ -62,7 +69,7 @@ fn vs_line(
 ) -> LineOut {
     var o: LineOut;
     let w = max(width * g.dpr, 1.0);
-    let px = world_to_px(pos) + normal * (w * 0.5);
+    let px = world_to_px(pos) + turn(normal) * (w * 0.5);
     o.pos = px_to_clip(px);
     var c = g.palette[color];
     // Hairlines thinner than a pixel fade instead of aliasing.
@@ -215,6 +222,8 @@ fn vs_sprite(
     @location(5) scale: vec3<f32>,
     @location(6) rotate: f32,
     @location(7) zoom_range: vec2<f32>,
+    @location(8) vis: f32,
+    @location(9) map_aligned: f32,
 ) -> SpriteOut {
     var o: SpriteOut;
     let night = g.night > 0.5;
@@ -223,15 +232,21 @@ fn vs_sprite(
     let t = quad_corner(vi) * 0.5 + 0.5;
     let half = g.viewport * 0.5;
     var centre = world_to_px(pos);
-    if (rotate == 0.0) {
+    // Icons stay upright on a turned chart unless their rotation is
+    // relative to north (`icon-rotation-alignment: map`).
+    var a = radians(rotate);
+    if (map_aligned > 0.5) {
+        a = a - atan2(g.rot.y, g.rot.x);
+    }
+    if (a == 0.0) {
         // Snap the top-left corner to the pixel grid for crisp 1:1 icons.
         centre = round(centre + half - size * 0.5) + size * 0.5 - half;
     }
-    let a = radians(rotate);
     let l = (t - 0.5) * size;
     let r = vec2<f32>(l.x * cos(a) - l.y * sin(a), l.x * sin(a) + l.y * cos(a));
     o.pos = px_to_clip(centre + r);
-    if (g.zoom < zoom_range.x || g.zoom >= zoom_range.y) {
+    // Hidden by the zoom range or the icon declutter.
+    if (g.zoom < zoom_range.x || g.zoom >= zoom_range.y || vis < 0.5) {
         o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); // culled
     }
     o.uv = mix(uvr.xy, uvr.zw, t);
@@ -340,7 +355,7 @@ fn vs_patline(
     let night = g.night > 0.5;
     let size = select(size_day, size_night, night);
     let w = line_width_at(width);
-    o.pos = px_to_clip(world_to_px(pos) + normal * (w * g.dpr * 0.5));
+    o.pos = px_to_clip(world_to_px(pos) + turn(normal) * (w * g.dpr * 0.5));
     if (g.zoom < zoom_range.x || g.zoom >= zoom_range.y) {
         o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
@@ -381,6 +396,7 @@ struct TextOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) halo: vec4<f32>,
+    @location(3) @interpolate(flat) turned: u32,
 };
 
 @vertex
@@ -392,6 +408,7 @@ fn vs_text(
     @location(3) uv: vec4<f32>,
     @location(4) color: u32,
     @location(5) halo: u32,
+    @location(6) angle: f32,
 ) -> TextOut {
     var o: TextOut;
     let t = quad_corner(vi) * 0.5 + 0.5;
@@ -399,16 +416,34 @@ fn vs_text(
     // onto screen pixels (no resampling blur).
     let half = g.viewport * 0.5;
     let a = floor(world_to_px(anchor) + half) - half;
-    o.pos = px_to_clip(a + offset + t * size);
+    var q = offset + t * size;
+    if (angle != 0.0) {
+        // Labels along lines: turned about the anchor.
+        q = vec2<f32>(q.x * cos(angle) - q.y * sin(angle), q.x * sin(angle) + q.y * cos(angle));
+    }
+    o.pos = px_to_clip(a + q);
     o.uv = mix(uv.xy, uv.zw, t);
     o.color = g.palette[color];
     o.halo = g.palette[halo];
+    o.turned = select(0u, 1u, angle != 0.0);
     return o;
 }
 
 @fragment
 fn fs_text(i: TextOut) -> @location(0) vec4<f32> {
-    let s = textureSample(atlas, atlas_sampler, i.uv);
+    var s = textureSample(atlas, atlas_sampler, i.uv);
+    if (i.turned == 1u) {
+        // Turned glyphs no longer land 1:1 on pixels: filter them.
+        let dim = vec2<f32>(textureDimensions(atlas));
+        let p = i.uv * dim - 0.5;
+        let f = fract(p);
+        let b = vec2<i32>(floor(p));
+        let t00 = textureLoad(atlas, b, 0);
+        let t10 = textureLoad(atlas, b + vec2<i32>(1, 0), 0);
+        let t01 = textureLoad(atlas, b + vec2<i32>(0, 1), 0);
+        let t11 = textureLoad(atlas, b + vec2<i32>(1, 1), 0);
+        s = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+    }
     let fill_a = s.r * i.color.a;
     let halo_a = s.g * i.halo.a;
     let a = fill_a + halo_a * (1.0 - fill_a);

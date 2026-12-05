@@ -1,9 +1,10 @@
 //! A coarse depth grid of the loaded chart.
 //!
-//! At load time every tile of the most detailed zoom level is rasterised into
-//! a `CELLS`×`CELLS` grid of minimum depths (from `DEPARE` depth areas, minus
-//! land, shoreline constructions, rocks, wrecks and obstructions), with a flag
-//! on cells that lie in a fairway or on a recommended track / navigation line.
+//! Each tile of the most detailed zoom level is rasterised, when a route
+//! first needs it, into a `CELLS`×`CELLS` grid of minimum depths (from
+//! `DEPARE` depth areas, minus land, shoreline constructions, rocks, wrecks
+//! and obstructions), with a flag on cells that lie in a fairway or on a
+//! recommended track / navigation line.
 //!
 //! The route planner below is an A* search over these cells.
 
@@ -26,11 +27,7 @@ const EXT: f32 = 4096.0;
 /// Depth code of a cell (low 6 bits): 0 = no water / unknown / hazard,
 /// otherwise 1 + depth in half metres (1 = 0 m, 7 = 3 m, 63 ≥ 31 m).
 pub fn depth_code(depth_m: f64) -> u8 {
-    if depth_m.is_nan() || depth_m < 0.0 {
-        0
-    } else {
-        (1.0 + (depth_m * 2.0).floor()).min(63.0) as u8
-    }
+    if depth_m.is_nan() || depth_m < 0.0 { 0 } else { (1.0 + (depth_m * 2.0).floor()).min(63.0) as u8 }
 }
 
 /// Cell flags: in a fairway area (`FAIRWY`)…
@@ -102,7 +99,7 @@ impl TileRaster {
                 }
             }
             xs.sort_by(f32::total_cmp);
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 // Cells with centre in [x0, x1).
                 let c0 = ((pair[0] / step - 0.5).ceil().max(0.0)) as usize;
                 let c1 = ((pair[1] / step - 0.5).ceil().max(0.0) as usize).min(self.n);
@@ -206,23 +203,115 @@ impl TileRaster {
     }
 }
 
+/// One tile of the grid, rasterised.
+struct GridTile {
+    cells: Cells,
+    /// Candidate bits (None: the tile has none). See `DepthGrid::candidate`.
+    cand: Option<Box<[u64]>>,
+    /// Buoys, beacons, piles and mooring posts in it (world units).
+    marks: Vec<[f64; 2]>,
+}
+
+/// A tile's cells: most tiles are all land or all deep water, and keep one
+/// value instead of `CELLS`² of them.
+enum Cells {
+    Uniform(u8),
+    Full(Box<[u8]>),
+}
+
+impl GridTile {
+    const NONE: GridTile = GridTile { cells: Cells::Uniform(0), cand: None, marks: Vec::new() };
+
+    fn bytes(&self) -> usize {
+        let cells = match &self.cells {
+            Cells::Uniform(_) => 0,
+            Cells::Full(c) => c.len(),
+        };
+        cells + self.cand.as_ref().map_or(0, |c| c.len() * 8) + self.marks.len() * 16
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> u8 {
+        match &self.cells {
+            Cells::Uniform(v) => *v,
+            Cells::Full(c) => c[i],
+        }
+    }
+
+    /// Applies `f` to cell `i`, storing every cell once a cell differs.
+    fn update(&mut self, i: usize, n: usize, f: impl Fn(u8) -> u8) {
+        let old = self.get(i);
+        let new = f(old);
+        if new == old {
+            return;
+        }
+        if let Cells::Uniform(v) = self.cells {
+            self.cells = Cells::Full(vec![v; n * n].into_boxed_slice());
+        }
+        if let Cells::Full(c) = &mut self.cells {
+            c[i] = new;
+        }
+    }
+}
+
+/// A change made to the rasterised cells after loading, kept so a tile
+/// rasterised later gets it too.
+#[derive(Clone, Copy)]
+enum Patch {
+    /// A lock chamber: water of unknown depth (0 m code), keeping the
+    /// waterway flag.
+    Lock,
+    /// These flags on cells with water (a two-way route area).
+    Or(u8),
+}
+
+impl Patch {
+    fn apply(self, c: u8) -> u8 {
+        match self {
+            Patch::Lock => (c & DEPTH).max(1) | (c & WATERWAY),
+            Patch::Or(bits) => {
+                if c & DEPTH != 0 {
+                    c | bits
+                } else {
+                    c
+                }
+            }
+        }
+    }
+}
+
+/// Rasterises one tile of the grid (tile coordinates relative to the data's
+/// north-west corner), or None where the chart has no tile.
+pub type TileLoader = Box<dyn Fn((i64, i64)) -> Option<TileRaster> + Send + Sync>;
+
 /// Depth grid over all tiles of the top zoom level, in world cell coordinates
 /// (cell (0,0) is the north-west corner of the loaded data).
+///
+/// With a loader (`DepthGrid::lazy`), a tile is rasterised the first time
+/// any of its cells is asked for, and the planner rasterises the tiles of
+/// its search window in parallel before it starts (`prefetch`): only the
+/// part of the chart routes go through is ever held. `trim` drops them
+/// again when they pass a budget.
 pub struct DepthGrid {
     /// Size in tiles.
     pub tw: usize,
     pub th: usize,
-    /// Tile → slot in `data` (u32::MAX = no tile).
-    slot: Vec<u32>,
-    data: Vec<u8>,
-    /// Candidate bits per slot (None: the tile has none). See `candidate`.
-    cand: Vec<Option<Box<[u64]>>>,
+    /// Per tile, once rasterised (tiles the chart has none of: from the
+    /// start, as no water).
+    tiles: Box<[std::sync::OnceLock<GridTile>]>,
+    /// The chart has a tile there.
+    present: Box<[u64]>,
+    loader: Option<TileLoader>,
+    /// Lock chambers and two-way route areas, per tile: (cell in the tile,
+    /// change), applied in order when the tile is rasterised.
+    patches: std::collections::HashMap<usize, Vec<(u32, Patch)>>,
+    /// Bytes of the tiles rasterised so far.
+    loaded: std::sync::atomic::AtomicUsize,
+    /// Some rasterised tile has marks (`keep_off` has work to do).
+    any_marks: std::sync::atomic::AtomicBool,
     /// Cells of narrow passages found open against the chart's outlines by
     /// earlier routes, by the depth code and the least width asked for.
     proven: std::sync::Mutex<std::collections::HashMap<(u8, u64), Opened>>,
-    /// Buoys, beacons, piles and mooring posts (world units), by the tile
-    /// of the data they are in.
-    marks: std::collections::HashMap<(i64, i64), Vec<[f64; 2]>>,
     /// Lock chamber cells → index into `locks`.
     lock_cells: std::collections::HashMap<(i64, i64), u16>,
     pub locks: Vec<Lock>,
@@ -258,33 +347,55 @@ impl DepthGrid {
     }
 
     /// A grid of `tw`×`th` tiles of `cells`×`cells` each, whose tile (0, 0)
-    /// is tile `origin` of the data.
+    /// is tile `origin` of the data, from tiles already rasterised.
     pub fn with_cells(tw: usize, th: usize, cells: usize, origin: (i64, i64), tiles: Vec<((usize, usize), TileRaster)>) -> Self {
-        let mut slot = vec![u32::MAX; tw * th];
-        let mut data = Vec::with_capacity(tiles.len() * cells * cells);
-        let mut cand = Vec::with_capacity(tiles.len());
-        let mut marks = std::collections::HashMap::new();
+        let mut g = Self::empty(tw, th, cells, origin, None);
         for ((x, y), r) in tiles {
             if x < tw && y < th && r.n == cells {
-                if !r.marks.is_empty() {
-                    let t = (x as i64 + origin.0, y as i64 + origin.1);
-                    let w = |p: &[f32; 2]| [(t.0 as f64 + p[0] as f64) * TILE, (t.1 as f64 + p[1] as f64) * TILE];
-                    marks.insert(t, r.marks.iter().map(w).collect());
-                }
-                slot[y * tw + x] = (data.len() / (cells * cells)) as u32;
-                data.extend_from_slice(&r.cells);
-                cand.push((!r.cand.is_empty()).then(|| r.cand.into_boxed_slice()));
+                let i = y * tw + x;
+                g.present[i / 64] |= 1 << (i % 64);
+                let t = g.compact((x, y), r);
+                g.tiles[i] = std::sync::OnceLock::from(t);
             }
         }
+        for (i, t) in g.tiles.iter_mut().enumerate() {
+            if t.get().is_none() && g.present[i / 64] & (1 << (i % 64)) == 0 {
+                *t = std::sync::OnceLock::from(GridTile::NONE);
+            }
+        }
+        g
+    }
+
+    /// A grid of `tw`×`th` tiles of `CELLS`² cells, of which those `present`
+    /// (tile coordinates) are rasterised by `loader` when first needed.
+    pub fn lazy(tw: usize, th: usize, present: impl IntoIterator<Item = (usize, usize)>, loader: TileLoader) -> Self {
+        let mut g = Self::empty(tw, th, CELLS, (0, 0), Some(loader));
+        for (x, y) in present {
+            if x < tw && y < th {
+                let i = y * tw + x;
+                g.present[i / 64] |= 1 << (i % 64);
+            }
+        }
+        for (i, t) in g.tiles.iter_mut().enumerate() {
+            if g.present[i / 64] & (1 << (i % 64)) == 0 {
+                *t = std::sync::OnceLock::from(GridTile::NONE);
+            }
+        }
+        g
+    }
+
+    fn empty(tw: usize, th: usize, cells: usize, origin: (i64, i64), loader: Option<TileLoader>) -> Self {
         assert!(cells.is_power_of_two(), "{cells} cells per tile");
         DepthGrid {
             tw,
             th,
-            slot,
-            data,
-            cand,
+            tiles: (0..tw * th).map(|_| std::sync::OnceLock::new()).collect(),
+            present: vec![0u64; (tw * th).div_ceil(64)].into_boxed_slice(),
+            loader,
+            patches: Default::default(),
+            loaded: Default::default(),
+            any_marks: Default::default(),
             proven: Default::default(),
-            marks,
             lock_cells: Default::default(),
             locks: Vec::new(),
             cells,
@@ -294,6 +405,140 @@ impl DepthGrid {
             shapes: None,
             assumed_depth: false,
         }
+    }
+
+    /// A rasterised tile as kept: one value if all its cells are alike,
+    /// marks in world units.
+    fn compact(&self, (x, y): (usize, usize), r: TileRaster) -> GridTile {
+        let t = (x as i64 + self.origin.0, y as i64 + self.origin.1);
+        let w = |p: &[f32; 2]| [(t.0 as f64 + p[0] as f64) * TILE, (t.1 as f64 + p[1] as f64) * TILE];
+        let marks: Vec<[f64; 2]> = r.marks.iter().map(w).collect();
+        if !marks.is_empty() {
+            self.any_marks.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let first = r.cells.first().copied().unwrap_or(0);
+        let cells = if r.cells.iter().all(|&c| c == first) { Cells::Uniform(first) } else { Cells::Full(r.cells) };
+        let cand = (!r.cand.is_empty() && r.cand.iter().any(|&b| b != 0)).then(|| r.cand.into_boxed_slice());
+        let tile = GridTile { cells, cand, marks };
+        self.loaded.fetch_add(tile.bytes(), std::sync::atomic::Ordering::Relaxed);
+        tile
+    }
+
+    #[inline]
+    fn is_present(&self, i: usize) -> bool {
+        self.present[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    /// Tile `i`, rasterising it first if need be.
+    #[inline]
+    fn tile(&self, i: usize) -> &GridTile {
+        match self.tiles[i].get() {
+            Some(t) => t,
+            None => self.load(i),
+        }
+    }
+
+    #[cold]
+    fn load(&self, i: usize) -> &GridTile {
+        self.tiles[i].get_or_init(|| {
+            let (x, y) = (i % self.tw, i / self.tw);
+            let Some(r) = self.loader.as_ref().and_then(|l| l((x as i64 + self.origin.0, y as i64 + self.origin.1))) else {
+                return GridTile::NONE;
+            };
+            if r.n != self.cells {
+                return GridTile::NONE;
+            }
+            let mut t = self.compact((x, y), r);
+            if let Some(ps) = self.patches.get(&i) {
+                let before = t.bytes();
+                for &(c, p) in ps {
+                    t.update(c as usize, self.cells, |v| p.apply(v));
+                }
+                self.loaded.fetch_add(t.bytes() - before, std::sync::atomic::Ordering::Relaxed);
+            }
+            t
+        })
+    }
+
+    /// Rasterises the tiles under cells [x0, x1) × [y0, y1) that aren't
+    /// yet, in parallel: what a search over that window will read.
+    pub fn prefetch(&self, x0: i64, y0: i64, x1: i64, y1: i64) {
+        if self.loader.is_none() {
+            return;
+        }
+        let n = self.cells as i64;
+        let (tx0, ty0) = ((x0.max(0) / n) as usize, (y0.max(0) / n) as usize);
+        let (tx1, ty1) = (((x1.min(self.width()) + n - 1) / n) as usize, ((y1.min(self.height()) + n - 1) / n) as usize);
+        let todo: Vec<usize> = (ty0..ty1)
+            .flat_map(|y| (tx0..tx1).map(move |x| y * self.tw + x))
+            .filter(|&i| self.tiles[i].get().is_none() && self.is_present(i))
+            .collect();
+        todo.par_iter().for_each(|&i| {
+            self.load(i);
+        });
+    }
+
+    /// Drops the rasterised tiles more than a tile away from every point
+    /// of `paths` (world units): after a route is planned, what is left of
+    /// its search window. The tiles along the route stay for the safe zone
+    /// and for planning again nearby. Only a grid with a loader can.
+    pub fn keep_near(&mut self, paths: &[&[[f64; 2]]]) {
+        if self.loader.is_none() {
+            return;
+        }
+        let mut keep = vec![0u64; self.tiles.len().div_ceil(64)];
+        let (tw, th) = (self.tw as i64, self.th as i64);
+        let mut mark = |w: [f64; 2]| {
+            let (tx, ty) = ((w[0] / TILE).floor() as i64 - self.origin.0, (w[1] / TILE).floor() as i64 - self.origin.1);
+            for y in ty - 1..=ty + 1 {
+                for x in tx - 1..=tx + 1 {
+                    if x >= 0 && y >= 0 && x < tw && y < th {
+                        let i = (y * tw + x) as usize;
+                        keep[i / 64] |= 1 << (i % 64);
+                    }
+                }
+            }
+        };
+        for path in paths {
+            for (i, &p) in path.iter().enumerate() {
+                mark(p);
+                if let Some(&q) = path.get(i + 1) {
+                    // Every half tile along the leg.
+                    let n = ((q[0] - p[0]).hypot(q[1] - p[1]) / (TILE / 2.0)).ceil() as usize;
+                    for k in 1..n {
+                        let t = k as f64 / n as f64;
+                        mark([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+                    }
+                }
+            }
+        }
+        let mut bytes = 0;
+        for (i, t) in self.tiles.iter_mut().enumerate() {
+            if self.present[i / 64] & (1 << (i % 64)) == 0 {
+                continue;
+            }
+            if keep[i / 64] & (1 << (i % 64)) == 0 {
+                t.take();
+            } else if let Some(t) = t.get() {
+                bytes += t.bytes();
+            }
+        }
+        *self.loaded.get_mut() = bytes;
+    }
+
+    /// Bytes held: rasterised tiles plus the per-tile table.
+    pub fn bytes(&self) -> usize {
+        self.loaded.load(std::sync::atomic::Ordering::Relaxed)
+            + self.tiles.len() * std::mem::size_of::<std::sync::OnceLock<GridTile>>()
+            + self.patches.values().map(|p| p.len() * 8).sum::<usize>()
+    }
+
+    /// Tiles rasterised so far, of those the chart has.
+    #[cfg(test)]
+    pub fn tiles_loaded(&self) -> (usize, usize) {
+        let present = self.present.iter().map(|b| b.count_ones() as usize).sum();
+        let loaded = (0..self.tiles.len()).filter(|&i| self.is_present(i) && self.tiles[i].get().is_some()).count();
+        (loaded, present)
     }
 
     pub fn width(&self) -> i64 {
@@ -316,11 +561,7 @@ impl DepthGrid {
         let (x, y) = (x as usize, y as usize);
         // Shifts and masks: the hot path of the planner.
         let (sh, m) = (self.shift, self.cells - 1);
-        let s = self.slot[(y >> sh) * self.tw + (x >> sh)];
-        if s == u32::MAX {
-            return 0;
-        }
-        self.data[((s as usize) << (2 * sh)) + ((y & m) << sh) + (x & m)]
+        self.tile((y >> sh) * self.tw + (x >> sh)).get(((y & m) << sh) + (x & m))
     }
 
     /// The cell has charted water deeper than its own value somewhere
@@ -335,11 +576,7 @@ impl DepthGrid {
         }
         let (x, y) = (x as usize, y as usize);
         let (sh, m) = (self.shift, self.cells - 1);
-        let s = self.slot[(y >> sh) * self.tw + (x >> sh)];
-        if s == u32::MAX {
-            return false;
-        }
-        self.cand[s as usize].as_ref().is_some_and(|b| {
+        self.tile((y >> sh) * self.tw + (x >> sh)).cand.as_ref().is_some_and(|b| {
             let i = ((y & m) << sh) + (x & m);
             b[i / 64] & (1 << (i % 64)) != 0
         })
@@ -354,10 +591,7 @@ impl DepthGrid {
         let cells: Vec<Vec<[f64; 2]>> = outline.iter().map(|l| l.iter().map(|p| [p[0] / s, p[1] / s]).collect()).collect();
         let Some(area) = area_cells(&cells) else { return false };
         for (x, y) in area {
-            let c = self.at(x, y);
-            if c & DEPTH != 0 {
-                self.set(x, y, c | bits);
-            }
+            self.patch(x, y, Patch::Or(bits));
         }
         true
     }
@@ -367,17 +601,25 @@ impl DepthGrid {
         !self.lock_cells.is_empty() && self.lock_cells.contains_key(&(x, y))
     }
 
-    fn set(&mut self, x: i64, y: i64, v: u8) -> bool {
+    /// Changes cell (x, y) now if its tile is rasterised, and whenever it
+    /// is later. False where the chart has no tile.
+    fn patch(&mut self, x: i64, y: i64, p: Patch) -> bool {
         if x < 0 || y < 0 || x >= self.width() || y >= self.height() {
             return false;
         }
         let (xu, yu) = (x as usize, y as usize);
         let n = self.cells;
-        let s = self.slot[(yu / n) * self.tw + xu / n];
-        if s == u32::MAX {
+        let i = (yu / n) * self.tw + xu / n;
+        if !self.is_present(i) {
             return false;
         }
-        self.data[s as usize * n * n + (yu % n) * n + xu % n] = v;
+        let c = ((yu % n) * n + xu % n) as u32;
+        if let Some(t) = self.tiles[i].get_mut() {
+            let before = t.bytes();
+            t.update(c as usize, n, |v| p.apply(v));
+            *self.loaded.get_mut() += t.bytes() - before;
+        }
+        self.patches.entry(i).or_default().push((c, p));
         true
     }
 
@@ -416,9 +658,8 @@ impl DepthGrid {
         for pts in groups.values() {
             let id = self.locks.len() as u16;
             let mark = |g: &mut DepthGrid, x: i64, y: i64| {
-                let c = g.at(x, y);
                 // Water of unknown depth (0 m code), keeping the waterway flag.
-                if g.set(x, y, (c & DEPTH).max(1) | (c & WATERWAY)) {
+                if g.patch(x, y, Patch::Lock) {
                     g.lock_cells.entry((x, y)).or_insert(id);
                 }
             };
@@ -481,15 +722,13 @@ impl DepthGrid {
     /// The buoys and posts within `d` of the box `lo`..`hi` (world units).
     fn marks_near(&self, lo: [f64; 2], hi: [f64; 2], d: f64) -> Vec<[f64; 2]> {
         let mut out = Vec::new();
-        if self.marks.is_empty() {
-            return out;
-        }
         let t = |v: f64| (v / TILE).floor() as i64;
         let inside = |p: &&[f64; 2]| p[0] >= lo[0] - d && p[0] <= hi[0] + d && p[1] >= lo[1] - d && p[1] <= hi[1] + d;
         for ty in t(lo[1] - d)..=t(hi[1] + d) {
             for tx in t(lo[0] - d)..=t(hi[0] + d) {
-                if let Some(m) = self.marks.get(&(tx, ty)) {
-                    out.extend(m.iter().filter(inside));
+                let (x, y) = (tx - self.origin.0, ty - self.origin.1);
+                if x >= 0 && y >= 0 && (x as usize) < self.tw && (y as usize) < self.th {
+                    out.extend(self.tile(y as usize * self.tw + x as usize).marks.iter().filter(inside));
                 }
             }
         }
@@ -550,11 +789,13 @@ impl DepthGrid {
         while x < end {
             let (tx, off) = ((x / n) as usize, x % n);
             let take = (n - off).min(end - x) as usize;
-            let s = self.slot[ty * self.tw + tx];
-            if s != u32::MAX {
-                let base = s as usize * self.cells * self.cells + ry * self.cells + off as usize;
-                let o = (x - x0) as usize;
-                out[o..o + take].copy_from_slice(&self.data[base..base + take]);
+            let o = (x - x0) as usize;
+            match &self.tile(ty * self.tw + tx).cells {
+                Cells::Uniform(v) => out[o..o + take].fill(*v),
+                Cells::Full(c) => {
+                    let base = ry * self.cells + off as usize;
+                    out[o..o + take].copy_from_slice(&c[base..base + take]);
+                }
             }
             x += take as i64;
         }
@@ -605,10 +846,6 @@ impl DepthGrid {
             }
             side = 1 - side;
         }
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.data.len() + self.slot.len() * 4 + self.cand.iter().flatten().map(|b| b.len() * 8).sum::<usize>()
     }
 }
 
@@ -687,10 +924,18 @@ pub fn area_cells(lines: &[Vec<[f64; 2]>]) -> Option<Vec<(i64, i64)>> {
                 stack.push(j);
             }
         };
-        if x > 0 { push(i - 1, &mut m) }
-        if x + 1 < w { push(i + 1, &mut m) }
-        if y > 0 { push(i - w, &mut m) }
-        if y + 1 < h { push(i + w, &mut m) }
+        if x > 0 {
+            push(i - 1, &mut m)
+        }
+        if x + 1 < w {
+            push(i + 1, &mut m)
+        }
+        if y > 0 {
+            push(i - w, &mut m)
+        }
+        if y + 1 < h {
+            push(i + w, &mut m)
+        }
     }
     if !m.contains(&0) {
         return None; // nothing enclosed: the outline doesn't close
@@ -714,7 +959,6 @@ pub struct Route {
     /// Waypoints in world units, from A to B.
     pub points: Vec<[f64; 2]>,
     /// Cells expanded by the search.
-    #[allow(dead_code)]
     pub expanded: usize,
     /// Start / end were on land or in shallow water and were moved to the
     /// nearest navigable cell (the first / last leg is then a connector).
@@ -784,9 +1028,19 @@ pub struct Prefs {
 
 impl Prefs {
     /// No shore margin, no fairway preference: the shortest path.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn shortest(min_depth: f64) -> Prefs {
-        Prefs { min_depth, shore_cells: 0.0, waterway: 0, waterway_factor: 1.0, slack: DEFAULT_SLACK, pref_depth: 0.0, lock_cost: 0.0, narrow: false, min_width: 0.0 }
+        Prefs {
+            min_depth,
+            shore_cells: 0.0,
+            waterway: 0,
+            waterway_factor: 1.0,
+            slack: DEFAULT_SLACK,
+            pref_depth: 0.0,
+            lock_cost: 0.0,
+            narrow: false,
+            min_width: 0.0,
+        }
     }
 }
 
@@ -803,7 +1057,9 @@ const CLEAR_TOL: u8 = 1;
 /// On charted waterways the shore cost counts half: the channel is marked.
 const WATERWAY_SHORE: f32 = 0.5;
 /// Default shortcut allowance: trades a little cost for far fewer legs
-/// where the path curves gently or steps between waterways.
+/// where the path curves gently or steps between waterways (the app's
+/// default is the 5 % corner smoothing in its settings).
+#[cfg(test)]
 pub const DEFAULT_SLACK: f32 = 1.05;
 /// Largest search window, in cells (1 byte each, plus search state only
 /// where the search goes). A 14k-tile data set is ~240M cells.
@@ -835,10 +1091,22 @@ const BAN_R: i64 = 12;
 
 /// 16 directions: the 8 neighbours and the 8 knight moves.
 const DIRS: [(i32, i32); 16] = [
-    (1, 0), (-1, 0), (0, 1), (0, -1),
-    (1, 1), (1, -1), (-1, 1), (-1, -1),
-    (2, 1), (2, -1), (-2, 1), (-2, -1),
-    (1, 2), (1, -2), (-1, 2), (-1, -2),
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (1, -1),
+    (-1, 1),
+    (-1, -1),
+    (2, 1),
+    (2, -1),
+    (-2, 1),
+    (-2, -1),
+    (1, 2),
+    (1, -2),
+    (-1, 2),
+    (-1, -2),
 ];
 
 /// Rows per strip when building a window's clearance in parallel.
@@ -851,11 +1119,17 @@ fn chamfer(d: &mut [u8], w: usize, h: usize) {
         for x in 0..w {
             let i = y * w + x;
             let mut v = d[i];
-            if x > 0 { v = v.min(d[i - 1].saturating_add(3)) }
+            if x > 0 {
+                v = v.min(d[i - 1].saturating_add(3))
+            }
             if y > 0 {
                 v = v.min(d[i - w].saturating_add(3));
-                if x > 0 { v = v.min(d[i - w - 1].saturating_add(4)) }
-                if x + 1 < w { v = v.min(d[i - w + 1].saturating_add(4)) }
+                if x > 0 {
+                    v = v.min(d[i - w - 1].saturating_add(4))
+                }
+                if x + 1 < w {
+                    v = v.min(d[i - w + 1].saturating_add(4))
+                }
             }
             d[i] = v;
         }
@@ -864,11 +1138,17 @@ fn chamfer(d: &mut [u8], w: usize, h: usize) {
         for x in (0..w).rev() {
             let i = y * w + x;
             let mut v = d[i];
-            if x + 1 < w { v = v.min(d[i + 1].saturating_add(3)) }
+            if x + 1 < w {
+                v = v.min(d[i + 1].saturating_add(3))
+            }
             if y + 1 < h {
                 v = v.min(d[i + w].saturating_add(3));
-                if x + 1 < w { v = v.min(d[i + w + 1].saturating_add(4)) }
-                if x > 0 { v = v.min(d[i + w - 1].saturating_add(4)) }
+                if x + 1 < w {
+                    v = v.min(d[i + w + 1].saturating_add(4))
+                }
+                if x > 0 {
+                    v = v.min(d[i + w - 1].saturating_add(4))
+                }
             }
             d[i] = v;
         }
@@ -913,6 +1193,9 @@ impl<'a> Window<'a> {
     /// The window [x0, x1) × [y0, y1) of `grid`, with `open` cells
     /// navigable whatever their depth (passages found on a finer grid).
     fn new(grid: &'a DepthGrid, x0: i64, y0: i64, x1: i64, y1: i64, p: Prefs, open: &'a Opened) -> Window<'a> {
+        // A lazy grid rasterises the window's tiles now, in parallel, rather
+        // than one by one as the rows below reach them.
+        grid.prefetch(x0, y0, x1, y1);
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let need = depth_code(p.min_depth).max(1);
         // Two-pass 3-4 chamfer distance to blocked cells, capped (fits u8).
@@ -987,7 +1270,27 @@ impl<'a> Window<'a> {
             }
         }
         let pref_code = if p.pref_depth > p.min_depth.max(0.0) { depth_code(p.pref_depth) } else { 0 };
-        Window { grid, x0, y0, w, h, clear, lut, dlut, pref_code, way: p.waterway, slack: p.slack.max(1.0), min_cost, locks, lock_bits, lock_cost: p.lock_cost.max(0.0), cross: false, banned: None, open, need }
+        Window {
+            grid,
+            x0,
+            y0,
+            w,
+            h,
+            clear,
+            lut,
+            dlut,
+            pref_code,
+            way: p.waterway,
+            slack: p.slack.max(1.0),
+            min_cost,
+            locks,
+            lock_bits,
+            lock_cost: p.lock_cost.max(0.0),
+            cross: false,
+            banned: None,
+            open,
+            need,
+        }
     }
 
     #[inline]
@@ -1030,7 +1333,9 @@ impl<'a> Window<'a> {
     /// A cell that is navigable only because a finer grid found it open.
     fn opened(&self, x: i32, y: i32) -> bool {
         !self.open.is_empty()
-            && self.idx(x, y).is_some_and(|i| self.raw(i) & DEPTH < self.need && !self.in_lock(i) && self.open.contains(&(self.x0 + x as i64, self.y0 + y as i64)))
+            && self.idx(x, y).is_some_and(|i| {
+                self.raw(i) & DEPTH < self.need && !self.in_lock(i) && self.open.contains(&(self.x0 + x as i64, self.y0 + y as i64))
+            })
     }
     /// Cost of a cell that is not navigable water.
     #[inline]
@@ -1454,9 +1759,12 @@ pub fn plan(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<
     let mut r = if prefs.narrow { plan_narrow(grid, a, b, prefs) } else { plan_wide(grid, a, b, prefs) }?;
     let legs = r.points.len();
     keep_off(grid, &mut r, prefs);
-    if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+    if crate::debug::debug().narrow {
         eprintln!("  kept off buoys and posts: {} corners added, {} still close", r.points.len() - legs, r.close.len());
-        eprintln!("  final {:?}", r.points.iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect::<Vec<_>>());
+        eprintln!(
+            "  final {:?}",
+            r.points.iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect::<Vec<_>>()
+        );
     }
     Ok(r)
 }
@@ -1466,7 +1774,7 @@ pub fn plan(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<
 /// whoever would rather not squeeze through. There is none if that route
 /// takes the same passages after all (there being no other way), or has to
 /// cross land or shallows.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn plan_both(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Result<(Route, Option<Route>), String> {
     let main = plan(grid, a, b, Prefs { narrow: true, ..prefs })?;
     let alt = alternative(grid, a, b, prefs, &main);
@@ -1485,7 +1793,9 @@ pub fn alternative(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs, mai
         let mid = [(n.from[0] + n.to[0]) / 2.0, (n.from[1] + n.to[1]) / 2.0];
         alt.points.windows(2).all(|w| seg_dist(mid, w[0], w[1]) > near)
     };
-    plan(grid, a, b, Prefs { narrow: false, ..prefs }).ok().filter(|alt| alt.crossings.is_empty() && main.narrow.iter().any(|n| avoids(alt, n)))
+    plan(grid, a, b, Prefs { narrow: false, ..prefs })
+        .ok()
+        .filter(|alt| alt.crossings.is_empty() && main.narrow.iter().any(|n| avoids(alt, n)))
 }
 
 /// How far a route keeps from a buoy or a post where there is room (grid
@@ -1508,7 +1818,7 @@ const MARK_MIN: f64 = 0.5;
 /// cells is listed in `Route::close`.
 fn keep_off(grid: &DepthGrid, r: &mut Route, prefs: Prefs) {
     let n = r.points.len();
-    if grid.marks.is_empty() || n < 2 {
+    if !grid.any_marks.load(std::sync::atomic::Ordering::Relaxed) || n < 2 {
         return;
     }
     let cs = grid.cs();
@@ -1685,7 +1995,7 @@ fn plan_narrow(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Resu
             Ok(r) => r,
             // Not even through candidates: see what the water alone gives.
             Err(e) if guess => {
-                if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+                if crate::debug::debug().narrow {
                     eprintln!("narrow round {round}: guess failed: {e}");
                 }
                 guess = false;
@@ -1694,8 +2004,14 @@ fn plan_narrow(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Resu
             Err(_) => break,
         };
         r.expanded += expanded;
-        if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
-            eprintln!("narrow round {round}: guess {guess}, {} unproven, {} proven stretches, {} open, {} banned", r.crossings.len(), r.narrow.len(), open.len(), banned.len());
+        if crate::debug::debug().narrow {
+            eprintln!(
+                "narrow round {round}: guess {guess}, {} unproven, {} proven stretches, {} open, {} banned",
+                r.crossings.len(),
+                r.narrow.len(),
+                open.len(),
+                banned.len()
+            );
         }
         if r.crossings.is_empty() {
             if r.narrow.is_empty() {
@@ -1716,7 +2032,8 @@ fn plan_narrow(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs) -> Resu
             // Opened cells from different checks let the route through
             // where the finer grid has no way: close them again.
             let reach = REFINE_MARGIN_K * grid.k() as f64 * grid.cs();
-            let gone: Vec<(i64, i64)> = open.iter().copied().filter(|&c| f.crossings.iter().any(|x| seg_dist(grid.center_of(c), x.from, x.to) <= reach)).collect();
+            let gone: Vec<(i64, i64)> =
+                open.iter().copied().filter(|&c| f.crossings.iter().any(|x| seg_dist(grid.center_of(c), x.from, x.to) <= reach)).collect();
             if gone.is_empty() {
                 break;
             }
@@ -1883,15 +2200,33 @@ fn refine(grid: &DepthGrid, mut r: Route, prefs: Prefs) -> (Route, Vec<(i64, i64
                     snap: 4.0 * half,
                 };
                 let p = crate::mesh::passage(&shapes, pa, pb, lo, hi, &ask);
-                if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
+                if crate::debug::debug().narrow {
                     let widest = crate::mesh::widest(&shapes, pa, pb, lo, hi, &ask);
-                    eprintln!("  outlines: passage {} (width {:?}), widest way {:?} world units", if p.is_some() { "found" } else { "not found" }, p.as_ref().map(|p| p.width), widest);
+                    eprintln!(
+                        "  outlines: passage {} (width {:?}), widest way {:?} world units",
+                        if p.is_some() { "found" } else { "not found" },
+                        p.as_ref().map(|p| p.width),
+                        widest
+                    );
                 }
                 let p = p?;
-                if std::env::var_os("RUSTCPN_NARROW_DEBUG").is_some() {
-                    eprintln!("  outlines path {:?}", p.points.iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect::<Vec<_>>());
+                if crate::debug::debug().narrow {
+                    eprintln!(
+                        "  outlines path {:?}",
+                        p.points.iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect::<Vec<_>>()
+                    );
                 }
-                let f = Route { points: p.points, expanded: 0, snapped: (false, false), on_waterway: 0.0, locks: Vec::new(), crossings: Vec::new(), narrow: Vec::new(), close: Vec::new(), used: Vec::new() };
+                let f = Route {
+                    points: p.points,
+                    expanded: 0,
+                    snapped: (false, false),
+                    on_waterway: 0.0,
+                    locks: Vec::new(),
+                    crossings: Vec::new(),
+                    narrow: Vec::new(),
+                    close: Vec::new(),
+                    used: Vec::new(),
+                };
                 return Some((f, Some(p.width)));
             }
             let fine = (grid.refine.as_ref()?)(t0, w, h, FINE_CELLS)?;
@@ -1994,7 +2329,7 @@ fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs, open: &Op
         }
         let is_full = (x0, y0, x1, y1) == full;
         // The window doesn't depend on the fallback flag: build it once.
-        let timing = std::env::var_os("RUSTCPN_TIMING").is_some();
+        let timing = crate::debug::debug().timing;
         let t0 = std::time::Instant::now();
         let mut win = Window::new(grid, x0, y0, x1, y1, prefs, open);
         win.banned = banned;
@@ -2059,10 +2394,11 @@ fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs, open: &Op
                     let mut last = None;
                     for c in &cells {
                         let id = win.idx(c.0, c.1).and_then(|i| win.locks.get(&i).copied());
-                        if let Some(l) = id {
-                            if last != Some(l) && locks.last() != Some(&l) {
-                                locks.push(l);
-                            }
+                        if let Some(l) = id
+                            && last != Some(l)
+                            && locks.last() != Some(&l)
+                        {
+                            locks.push(l);
                         }
                         last = id;
                     }
@@ -2081,7 +2417,8 @@ fn plan_grid(grid: &DepthGrid, a: [f64; 2], b: [f64; 2], prefs: Prefs, open: &Op
                         last_err = NO_ROUTE.into();
                         continue;
                     }
-                    let narrow = if prefs.narrow { crossings_of(&win, &path, |x, y| win.opened(x, y), &mut Vec::new()) } else { Vec::new() };
+                    let narrow =
+                        if prefs.narrow { crossings_of(&win, &path, |x, y| win.opened(x, y), &mut Vec::new()) } else { Vec::new() };
                     return Ok(Route { points, expanded, snapped, on_waterway, locks, crossings, narrow, close: Vec::new(), used });
                 }
                 Err(e) => last_err = e,
@@ -2114,15 +2451,17 @@ fn crossings_of(win: &Window, path: &[(i32, i32)], blocked_at: impl Fn(i32, i32)
         let n = ((b.0 - a.0).abs().max((b.1 - a.1).abs()) * 3).max(1);
         for s in 0..=n {
             let t = s as f64 / n as f64;
-            let c = ((a.0 as f64 + 0.5 + (b.0 - a.0) as f64 * t).floor() as i32, (a.1 as f64 + 0.5 + (b.1 - a.1) as f64 * t).floor() as i32);
+            let c =
+                ((a.0 as f64 + 0.5 + (b.0 - a.0) as f64 * t).floor() as i32, (a.1 as f64 + 0.5 + (b.1 - a.1) as f64 * t).floor() as i32);
             if last == Some(c) {
                 continue;
             }
             let mut blocked: Vec<(i32, i32)> = Vec::new();
-            if let Some(l) = last {
-                if l.0 != c.0 && l.1 != c.1 {
-                    blocked.extend([(c.0, l.1), (l.0, c.1)].into_iter().filter(|s| blocked_at(s.0, s.1)));
-                }
+            if let Some(l) = last
+                && l.0 != c.0
+                && l.1 != c.1
+            {
+                blocked.extend([(c.0, l.1), (l.0, c.1)].into_iter().filter(|s| blocked_at(s.0, s.1)));
             }
             if blocked_at(c.0, c.1) {
                 blocked.push(c);
@@ -2294,7 +2633,9 @@ fn simplify(win: &Window, pts: &[(i32, i32)]) -> Vec<(i32, i32)> {
         let need = segs.iter().map(|l| l.1).min().unwrap_or(0);
         let need_d = segs.iter().map(|l| l.2).min().unwrap_or(0);
         let cross: f32 = segs.iter().map(|l| l.3).sum();
-        if fd <= simplify_cells && win.line_cost(a, b).is_some_and(|l| l.1.saturating_add(CLEAR_TOL) >= need && l.2 >= need_d && l.3 <= cross + 1e-3) {
+        if fd <= simplify_cells
+            && win.line_cost(a, b).is_some_and(|l| l.1.saturating_add(CLEAR_TOL) >= need && l.2 >= need_d && l.3 <= cross + 1e-3)
+        {
             return; // drop everything in between
         }
         keep[far] = true;
@@ -2315,7 +2656,17 @@ fn simplify(win: &Window, pts: &[(i32, i32)]) -> Vec<(i32, i32)> {
 mod tests {
     use super::*;
 
-    const DEEP: Prefs = Prefs { min_depth: 2.0, shore_cells: 4.0, waterway: WATERWAY, waterway_factor: 0.7, slack: 1.03, pref_depth: 0.0, lock_cost: 0.0, narrow: false, min_width: 0.0 };
+    const DEEP: Prefs = Prefs {
+        min_depth: 2.0,
+        shore_cells: 4.0,
+        waterway: WATERWAY,
+        waterway_factor: 0.7,
+        slack: 1.03,
+        pref_depth: 0.0,
+        lock_cost: 0.0,
+        narrow: false,
+        min_width: 0.0,
+    };
 
     #[test]
     fn prefers_deeper_water() {
@@ -2594,7 +2945,9 @@ mod tests {
         g.shapes = Some(Box::new(move |t0, w, h| {
             let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]];
             let land = match gap {
-                Some(gap) => vec![rect(60.0 * c, -c, 62.0 * c, 40.5 * c - gap / 2.0), rect(60.0 * c, 40.5 * c + gap / 2.0, 62.0 * c, 240.0 * c)],
+                Some(gap) => {
+                    vec![rect(60.0 * c, -c, 62.0 * c, 40.5 * c - gap / 2.0), rect(60.0 * c, 40.5 * c + gap / 2.0, 62.0 * c, 240.0 * c)]
+                }
                 None => vec![rect(60.0 * c, -c, 62.0 * c, 240.0 * c)],
             };
             let tiles = (0..h as i64)
@@ -2638,10 +2991,15 @@ mod tests {
         // The gap is row 40 (quarter rows 160 to 163): the route passes
         // the wall inside it.
         let fc = c / 4.0;
-        let at_wall: Vec<f64> = r.points.windows(2).filter(|w| (w[0][0] / c - 61.0) * (w[1][0] / c - 61.0) <= 0.0).map(|w| {
-            let t = (61.0 * c - w[0][0]) / (w[1][0] - w[0][0]).abs().max(1e-9) * (w[1][0] - w[0][0]).signum();
-            (w[0][1] + (w[1][1] - w[0][1]) * t) / fc
-        }).collect();
+        let at_wall: Vec<f64> = r
+            .points
+            .windows(2)
+            .filter(|w| (w[0][0] / c - 61.0) * (w[1][0] / c - 61.0) <= 0.0)
+            .map(|w| {
+                let t = (61.0 * c - w[0][0]) / (w[1][0] - w[0][0]).abs().max(1e-9) * (w[1][0] - w[0][0]).signum();
+                (w[0][1] + (w[1][1] - w[0][1]) * t) / fc
+            })
+            .collect();
         assert!(at_wall.len() == 1 && (160.0..164.0).contains(&at_wall[0]), "{at_wall:?} {:?}", r.points);
         // Found once, it is remembered: the same again.
         let again = plan(&g, a, b, Prefs { narrow: true, ..Prefs::shortest(1.0) }).expect("route");
@@ -2705,7 +3063,12 @@ mod tests {
         assert!(r.points.iter().all(|p| p[1] / c < 60.0), "{:?}", r.points);
         // Through the gap itself: between the two pieces of land.
         for x in [60.0, 61.0, 62.0] {
-            let ys: Vec<f64> = r.points.windows(2).filter(|s| (s[0][0] / c - x) * (s[1][0] / c - x) <= 0.0 && s[0][0] != s[1][0]).map(|s| (s[0][1] + (s[1][1] - s[0][1]) * (x * c - s[0][0]) / (s[1][0] - s[0][0])) / c).collect();
+            let ys: Vec<f64> = r
+                .points
+                .windows(2)
+                .filter(|s| (s[0][0] / c - x) * (s[1][0] / c - x) <= 0.0 && s[0][0] != s[1][0])
+                .map(|s| (s[0][1] + (s[1][1] - s[0][1]) * (x * c - s[0][0]) / (s[1][0] - s[0][0])) / c)
+                .collect();
             assert!(ys.len() == 1 && (ys[0] - 40.5).abs() <= 0.4 + 1e-9, "{ys:?} at {x}: {:?}", r.points);
         }
         // A boat needing a whole cell's width goes round, as without.
@@ -2872,7 +3235,10 @@ mod tests {
         let none = Opened::new();
         let win = Window::new(&g, 0, 0, w, h, p, &none);
         let cap = (40.0f32 * 3.0) as u8 + 4;
-        let mut d: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| if g.at(x, y) & DEPTH >= depth_code(2.0) { cap } else { 0 }).collect();
+        let mut d: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| if g.at(x, y) & DEPTH >= depth_code(2.0) { cap } else { 0 })
+            .collect();
         chamfer(&mut d, w as usize, h as usize);
         assert!(win.clear == d);
     }
@@ -2913,5 +3279,117 @@ mod tests {
         t.fill(&sq, |c| *c = 9);
         let n = t.cells.iter().filter(|&&c| c == 9).count();
         assert_eq!(n, CELLS * CELLS / 4);
+    }
+
+    /// Tile (x, y) of a 4×3 test chart: open 10 m water with a land bar
+    /// across tile (1, y) that has a gap at the bottom, a fairway in row 1,
+    /// and nothing in tile (3, 2).
+    fn test_tile(x: i64, y: i64) -> Option<TileRaster> {
+        if (x, y) == (3, 2) || !(0..4).contains(&x) || !(0..3).contains(&y) {
+            return None;
+        }
+        let mut t = TileRaster::new();
+        t.cells.fill(depth_code(10.0));
+        if x == 1 {
+            for r in 0..CELLS - 6 {
+                t.cells[r * CELLS + 60] = 0;
+            }
+        }
+        if y == 1 {
+            for c in t.cells.iter_mut() {
+                *c |= FAIRWAY;
+            }
+        }
+        Some(t)
+    }
+
+    fn lazy_test_grid(count: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> DepthGrid {
+        let present = (0..3).flat_map(|y| (0..4).map(move |x| (x, y))).filter(|&p| p != (3, 2));
+        DepthGrid::lazy(
+            4,
+            3,
+            present,
+            Box::new(move |(x, y)| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                test_tile(x, y)
+            }),
+        )
+    }
+
+    fn eager_test_grid() -> DepthGrid {
+        let tiles =
+            (0..3).flat_map(|y| (0..4).map(move |x| (x, y))).filter_map(|(x, y)| Some(((x as usize, y as usize), test_tile(x, y)?)));
+        DepthGrid::new(4, 3, tiles.collect())
+    }
+
+    #[test]
+    fn lazy_grid_reads_as_eager_one() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = DepthGrid::cell_size();
+        let gates = [[1.5 * TILE, 0.5 * TILE], [1.5 * TILE + 3.0 * c, 0.5 * TILE]];
+        let area = vec![vec![
+            [0.2 * TILE, 2.2 * TILE],
+            [0.8 * TILE, 2.2 * TILE],
+            [0.8 * TILE, 2.8 * TILE],
+            [0.2 * TILE, 2.8 * TILE],
+            [0.2 * TILE, 2.2 * TILE],
+        ]];
+        let mut lazy = lazy_test_grid(count.clone());
+        let mut eager = eager_test_grid();
+        for g in [&mut lazy, &mut eager] {
+            g.add_locks(&gates, &[], |_| 1.0);
+            assert!(g.mark_area(&area, TRACK));
+        }
+        // Locks and areas were noted, not rasterised.
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(lazy.tiles_loaded(), (0, 11));
+        let n = CELLS as i64;
+        for y in 0..3 * n {
+            for x in 0..4 * n {
+                assert_eq!(lazy.at(x, y), eager.at(x, y), "cell {x},{y}");
+                assert_eq!(lazy.candidate(x, y), eager.candidate(x, y));
+            }
+        }
+        // Each tile the chart has is rasterised once; the missing one never.
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 11);
+        assert_eq!(lazy.locks.len(), 1);
+        assert!(lazy.at(0 * n + 40, 2 * n + 40) & TRACK != 0);
+        // Whole-water tiles keep one value.
+        assert!(lazy.bytes() < 11 * CELLS * CELLS);
+    }
+
+    #[test]
+    fn lazy_grid_plans_like_eager_one_rasterising_only_its_window() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lazy = lazy_test_grid(count.clone());
+        let eager = eager_test_grid();
+        let c = DepthGrid::cell_size();
+        let (a, b) = ([20.5 * c, 20.5 * c], [180.5 * c, 20.5 * c]);
+        let (rl, re) = (plan(&lazy, a, b, DEEP).unwrap(), plan(&eager, a, b, DEEP).unwrap());
+        assert_eq!(rl.points, re.points);
+        let loaded = lazy.tiles_loaded().0;
+        assert!(loaded > 0 && loaded <= 11, "{loaded}");
+    }
+
+    #[test]
+    fn keep_near_drops_tiles_away_from_the_route_and_they_come_back() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut g = lazy_test_grid(count.clone());
+        let gates = [[3.5 * TILE, 2.5 * TILE - 40.0], [3.5 * TILE, 0.5 * TILE]];
+        g.add_locks(&gates[1..], &[], |_| 1.0);
+        g.prefetch(0, 0, g.width(), g.height());
+        assert_eq!(g.tiles_loaded(), (11, 11));
+        let lock_cell = DepthGrid::to_cell(gates[1]);
+        let before = g.at(lock_cell.0, lock_cell.1);
+        // A route in tile (0, 0): its 3×3 neighbourhood (here 2×2) stays.
+        let path = [[0.2 * TILE, 0.2 * TILE], [0.6 * TILE, 0.3 * TILE]];
+        g.keep_near(&[&path]);
+        assert_eq!(g.tiles_loaded(), (4, 11));
+        // A dropped tile is rasterised again, with its lock opened again.
+        assert_eq!(g.at(lock_cell.0, lock_cell.1), before);
+        assert_eq!(g.tiles_loaded(), (5, 11));
+        // Nothing to keep near: all go.
+        g.keep_near(&[]);
+        assert_eq!(g.tiles_loaded(), (0, 11));
     }
 }

@@ -95,8 +95,7 @@ const COLOUR: Table = &[
     ("magenta", 12),
     ("pink", 13),
 ];
-const COLPAT: Table =
-    &[("horizontal", 1), ("vertical", 2), ("diagonal", 3), ("squared", 4), ("stripes", 5), ("border", 6)];
+const COLPAT: Table = &[("horizontal", 1), ("vertical", 2), ("diagonal", 3), ("squared", 4), ("stripes", 5), ("border", 6)];
 const BOYSHP: Table = &[
     ("conical", 1),
     ("nun", 1),
@@ -347,13 +346,7 @@ const STATUS: Table = &[
     ("unwatched", 17),
     ("existence_doubtful", 18),
 ];
-const CONDTN: Table = &[
-    ("under_construction", 1),
-    ("ruined", 2),
-    ("under_reclamation", 3),
-    ("wingless", 4),
-    ("planned_construction", 5),
-];
+const CONDTN: Table = &[("under_construction", 1), ("ruined", 2), ("under_reclamation", 3), ("wingless", 4), ("planned_construction", 5)];
 const MARSYS: Table = &[("iala-a", 1), ("iala-b", 2), ("none", 9), ("other", 10), ("cevni", 11)];
 const TRAFIC: Table = &[("inbound", 1), ("outbound", 2), ("one-way", 3), ("two-way", 4)];
 const NATSUR: Table = &[
@@ -408,8 +401,7 @@ const PRODCT: Table = &[
     ("cement", 21),
     ("grain", 22),
 ];
-const CATWRK: Table =
-    &[("non-dangerous", 1), ("dangerous", 2), ("distributed_remains", 3), ("mast_showing", 4), ("hull_showing", 5)];
+const CATWRK: Table = &[("non-dangerous", 1), ("dangerous", 2), ("distributed_remains", 3), ("mast_showing", 4), ("hull_showing", 5)];
 const CATOBS: Table = &[
     ("stump", 1),
     ("wellhead", 2),
@@ -422,16 +414,8 @@ const CATOBS: Table = &[
     ("ground_tackle", 9),
     ("boom", 10),
 ];
-const CATMOR: Table = &[
-    ("dolphin", 1),
-    ("deviation_dolphin", 2),
-    ("bollard", 3),
-    ("wall", 4),
-    ("pile", 5),
-    ("post", 5),
-    ("chain", 6),
-    ("buoy", 7),
-];
+const CATMOR: Table =
+    &[("dolphin", 1), ("deviation_dolphin", 2), ("bollard", 3), ("wall", 4), ("pile", 5), ("post", 5), ("chain", 6), ("buoy", 7)];
 const CATHAF: Table = &[
     ("roro", 1),
     ("timber", 2),
@@ -562,8 +546,7 @@ const CATBRG: Table = &[
     ("aqueduct", 11),
     ("suspension", 12),
 ];
-const CATGAT: Table =
-    &[("general", 1), ("flood_barrage", 2), ("caisson", 3), ("lock", 4), ("dyke", 5), ("sluice", 6)];
+const CATGAT: Table = &[("general", 1), ("flood_barrage", 2), ("caisson", 3), ("lock", 4), ("dyke", 5), ("sluice", 6)];
 const CATSLC: Table = &[
     ("breakwater", 1),
     ("groyne", 2),
@@ -652,8 +635,7 @@ const CATOFP: Table = &[
 ];
 const CATMFA: Table = &[("crustaceans", 1), ("oysters_mussels", 2), ("fish", 3), ("seaweed", 4), ("pearl_culture", 5)];
 const CATCRN: Table = &[("non-specific", 1), ("container", 2), ("sheerlegs", 3), ("travelling", 4), ("a-frame", 5)];
-const CATDPG: Table =
-    &[("general", 1), ("chemical", 2), ("nuclear", 3), ("explosives", 4), ("spoil", 5), ("vessel", 6)];
+const CATDPG: Table = &[("general", 1), ("chemical", 2), ("nuclear", 3), ("explosives", 4), ("spoil", 5), ("vessel", 6)];
 const CATTRK: Table = &[("fixed_marks", 1), ("no_fixed_marks", 2)];
 const CATNAV: Table = &[("clearing", 1), ("transit", 2), ("leading", 3)];
 const CATPLE: Table = &[("stake", 1), ("post", 3), ("tripodal", 4)];
@@ -724,13 +706,7 @@ const FUNCTN: Table = &[
     ("stadium", 41),
     ("bus_station", 42),
 ];
-const CATHLK: Table = &[
-    ("floating_restaurant", 1),
-    ("historic", 2),
-    ("museum", 3),
-    ("accommodation", 4),
-    ("floating_breakwater", 5),
-];
+const CATHLK: Table = &[("floating_restaurant", 1), ("historic", 2), ("museum", 3), ("accommodation", 4), ("floating_breakwater", 5)];
 const CATSIL: Table = &[("silo", 1), ("tank", 2), ("grain_elevator", 3), ("water_tower", 4)];
 const CATFRY: Table = &[("free", 1), ("cable", 2), ("ice", 3)];
 const CATRAS: Table = &[("surveillance", 1), ("coast", 2)];
@@ -748,8 +724,7 @@ const CATPRA: Table = &[
 ];
 const CATFIF: Table = &[("stake", 1), ("trap", 2), ("weir", 3), ("tunny", 4)];
 const CATTSS: Table = &[("imo_adopted", 1), ("not_imo_adopted", 2)];
-const CATFOR: Table =
-    &[("castle", 1), ("fort", 2), ("battery", 3), ("blockhouse", 4), ("martello_tower", 5), ("redoubt", 6)];
+const CATFOR: Table = &[("castle", 1), ("fort", 2), ("battery", 3), ("blockhouse", 4), ("martello_tower", 5), ("redoubt", 6)];
 const CATMPA: Table = &[("torpedo", 2), ("submarine", 3), ("firing", 4), ("mine-laying", 5), ("small_arms", 6)];
 const CATWED: Table = &[("kelp", 1), ("sea_weed", 2), ("seagrass", 3), ("sargasso", 4)];
 const CATWAT: Table = &[("breakers", 1), ("eddies", 2), ("overfalls", 3), ("tide_rips", 4), ("bombora", 5)];
@@ -1058,11 +1033,8 @@ pub fn parse_litchr(s: &str) -> (Option<i64>, Option<String>) {
             _ => chr.push(ch),
         }
     }
-    let code = LITCHR
-        .iter()
-        .find(|(k, _)| *k == chr)
-        .or_else(|| LITCHR.iter().find(|(k, _)| k.eq_ignore_ascii_case(&chr)))
-        .map(|&(_, c)| c);
+    let code =
+        LITCHR.iter().find(|(k, _)| *k == chr).or_else(|| LITCHR.iter().find(|(k, _)| k.eq_ignore_ascii_case(&chr))).map(|&(_, c)| c);
     let group = (!groups.is_empty()).then(|| groups.concat());
     (code, group)
 }
@@ -1124,12 +1096,11 @@ fn read_attrs(
 ) -> Vec<(&'static str, Val)> {
     let get = |key: &str| prefixes.iter().find_map(|p| e.tag(&format!("{p}{key}")));
     let mut attrs = Vec::new();
-    if let Some((acr, kind)) = cat {
-        if let Some(v) = get("category") {
-            if let Some(val) = convert(kind, acr, v, stats) {
-                set(&mut attrs, acr, val);
-            }
-        }
+    if let Some((acr, kind)) = cat
+        && let Some(v) = get("category")
+        && let Some(val) = convert(kind, acr, v, stats)
+    {
+        set(&mut attrs, acr, val);
     }
     let shape = match class {
         c if c.starts_with("BOY") => Some(("BOYSHP", BOYSHP)),
@@ -1137,10 +1108,10 @@ fn read_attrs(
         "TOPMAR" | "DAYMAR" => Some(("TOPSHP", TOPSHP)),
         _ => None,
     };
-    if let (Some((acr, t)), Some(v)) = (shape, get("shape")) {
-        if let Some(val) = convert(Kind::Enum(t), acr, v, stats) {
-            set(&mut attrs, acr, val);
-        }
+    if let (Some((acr, t)), Some(v)) = (shape, get("shape"))
+        && let Some(val) = convert(Kind::Enum(t), acr, v, stats)
+    {
+        set(&mut attrs, acr, val);
     }
     for &(key, acr, kind) in ATTRS {
         let acr = match (key, class) {
@@ -1150,17 +1121,17 @@ fn read_attrs(
         if attrs.iter().any(|(a, _)| *a == acr) {
             continue;
         }
-        if let Some(v) = get(key) {
-            if let Some(val) = convert(kind, acr, v, stats) {
-                set(&mut attrs, acr, val);
-            }
+        if let Some(v) = get(key)
+            && let Some(val) = convert(kind, acr, v, stats)
+        {
+            set(&mut attrs, acr, val);
         }
     }
     // A group given only inside the character ("Fl(2)").
-    if !attrs.iter().any(|(a, _)| *a == "SIGGRP") {
-        if let Some(g) = get("character").and_then(|v| parse_litchr(v).1) {
-            set(&mut attrs, "SIGGRP", Val::Str(g));
-        }
+    if !attrs.iter().any(|(a, _)| *a == "SIGGRP")
+        && let Some(g) = get("character").and_then(|v| parse_litchr(v).1)
+    {
+        set(&mut attrs, "SIGGRP", Val::Str(g));
     }
     attrs
 }
@@ -1217,9 +1188,8 @@ fn is_closed(l: &[Pt]) -> bool {
 /// The geometry for a class from the element's, or None if it does not fit.
 fn geometry_for(e: &Element, prims: Prims, force_line: bool) -> Option<Geom> {
     let area_point = |polys: &[Polygon]| {
-        let biggest = polys.iter().max_by(|a, b| {
-            super::geom::signed_area(&a[0]).abs().total_cmp(&super::geom::signed_area(&b[0]).abs())
-        })?;
+        let biggest =
+            polys.iter().max_by(|a, b| super::geom::signed_area(&a[0]).abs().total_cmp(&super::geom::signed_area(&b[0]).abs()))?;
         label_point(biggest).map(Geom::Point)
     };
     match &e.geom {
@@ -1360,18 +1330,18 @@ pub fn map_element(e: &Element, stats: &mut MapStats) -> Vec<Feature> {
             if attrs.iter().any(|(a, _)| ATTRS.iter().any(|&(kk, acr, _)| kk == k && acr == *a)) {
                 continue;
             }
-            if let Some(&(_, acr, kind)) = ATTRS.iter().find(|(kk, _, _)| *kk == k) {
-                if let Some(v) = e.tag(&format!("seamark:{k}")) {
-                    if let Some(val) = convert(kind, acr, v, stats) {
-                        set(&mut attrs, acr, val);
-                    }
-                }
+            if let Some(&(_, acr, kind)) = ATTRS.iter().find(|(kk, _, _)| *kk == k)
+                && let Some(v) = e.tag(&format!("seamark:{k}"))
+                && let Some(val) = convert(kind, acr, v, stats)
+            {
+                set(&mut attrs, acr, val);
             }
         }
-        if matches!(def.class, "UWTROC" | "WRECKS" | "OBSTRN") && !attrs.iter().any(|(a, _)| *a == "VALSOU") {
-            if let Some(d) = e.tag("depth").and_then(parse_num) {
-                set(&mut attrs, "VALSOU", Val::Num(d));
-            }
+        if matches!(def.class, "UWTROC" | "WRECKS" | "OBSTRN")
+            && !attrs.iter().any(|(a, _)| *a == "VALSOU")
+            && let Some(d) = e.tag("depth").and_then(parse_num)
+        {
+            set(&mut attrs, "VALSOU", Val::Num(d));
         }
         for &(k, v) in def.fixed {
             set(&mut attrs, k, Val::Int(v));
@@ -1386,10 +1356,10 @@ pub fn map_element(e: &Element, stats: &mut MapStats) -> Vec<Feature> {
             attrs,
             overview: matches!(def.class, "LITVES"),
         });
-        if let Some(p) = at {
-            if has_prefix(e, "seamark:light:") {
-                out.extend(lights(e, p, None, false, stats));
-            }
+        if let Some(p) = at
+            && has_prefix(e, "seamark:light:")
+        {
+            out.extend(lights(e, p, None, false, stats));
         }
     }
 
@@ -1398,13 +1368,7 @@ pub fn map_element(e: &Element, stats: &mut MapStats) -> Vec<Feature> {
     let mut sub = |class: &'static str, osm: &str, sub: u64, cat: Option<(&'static str, Kind)>, stats: &mut MapStats| {
         let px = format!("seamark:{osm}:");
         let attrs = read_attrs(e, &[px.as_str()], class, cat, stats);
-        out.push(Feature {
-            layer: class.into(),
-            id: feature_id(e.osm_type, e.id, sub),
-            geom: Geom::Point(p),
-            attrs,
-            overview: false,
-        });
+        out.push(Feature { layer: class.into(), id: feature_id(e.osm_type, e.id, sub), geom: Geom::Point(p), attrs, overview: false });
     };
     if def.class != "TOPMAR" && has_prefix(e, "seamark:topmark:") {
         sub("TOPMAR", "topmark", SUB_TOPMARK, None, stats);
@@ -1428,8 +1392,7 @@ pub fn map_element(e: &Element, stats: &mut MapStats) -> Vec<Feature> {
 /// `seamark:<prefix>:` their seamark attributes (if any) would use.
 fn extra_def(e: &Element) -> Option<(&'static ClassDef, &'static str)> {
     static PIER: ClassDef = ClassDef { osm: "", class: "SLCONS", prims: PLA, cat: None, fixed: &[("CATSLC", 4)] };
-    static BREAKWATER: ClassDef =
-        ClassDef { osm: "", class: "SLCONS", prims: PLA, cat: None, fixed: &[("CATSLC", 1)] };
+    static BREAKWATER: ClassDef = ClassDef { osm: "", class: "SLCONS", prims: PLA, cat: None, fixed: &[("CATSLC", 1)] };
     static GROYNE: ClassDef = ClassDef { osm: "", class: "SLCONS", prims: PLA, cat: None, fixed: &[("CATSLC", 2)] };
     static LOCK_GATE: ClassDef = ClassDef { osm: "", class: "GATCON", prims: PL, cat: None, fixed: &[("CATGAT", 4)] };
     static ISLAND: ClassDef = ClassDef { osm: "", class: "LNDRGN", prims: P, cat: None, fixed: &[] };
@@ -1480,9 +1443,8 @@ mod tests {
     #[test]
     fn every_table_value_is_unique_after_normalising() {
         for t in [
-            COLOUR, COLPAT, BOYSHP, BCNSHP, TOPSHP, CATLAM, CATCAM, CATSPM, CATLIT, EXCLIT, LITVIS, WATLEV, STATUS,
-            CATWRK, CATOBS, CATMOR, CATHAF, CATSCF, CATACH, CATREA, RESTRN, CATBRG, CATGAT, CATSLC, CATFOG, CATLMK,
-            FUNCTN, CATSEA, PRODCT, NATSUR,
+            COLOUR, COLPAT, BOYSHP, BCNSHP, TOPSHP, CATLAM, CATCAM, CATSPM, CATLIT, EXCLIT, LITVIS, WATLEV, STATUS, CATWRK, CATOBS, CATMOR,
+            CATHAF, CATSCF, CATACH, CATREA, RESTRN, CATBRG, CATGAT, CATSLC, CATFOG, CATLMK, FUNCTN, CATSEA, PRODCT, NATSUR,
         ] {
             let mut seen = HashMap::new();
             for (k, v) in t {
@@ -1624,7 +1586,8 @@ mod tests {
         assert_eq!(f[0].attr("VALSOU"), Some(&Val::Num(0.5)));
         let (f, _) = map(&[("seamark:type", "wreck"), ("seamark:wreck:category", "dangerous")]);
         assert_eq!(f[0].attr("CATWRK"), Some(&Val::Int(2)));
-        let (f, _) = map(&[("seamark:type", "obstruction"), ("seamark:obstruction:category", "foul_ground"), ("seamark:water_level", "submerged")]);
+        let (f, _) =
+            map(&[("seamark:type", "obstruction"), ("seamark:obstruction:category", "foul_ground"), ("seamark:water_level", "submerged")]);
         assert_eq!(f[0].attr("CATOBS"), Some(&Val::Int(7)));
         assert_eq!(f[0].attr("WATLEV"), Some(&Val::Int(3)));
     }
@@ -1650,7 +1613,11 @@ mod tests {
     fn areas_and_lines() {
         let mut st = MapStats::default();
         let sq = vec![[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-        let mut e = node(&[("seamark:type", "restricted_area"), ("seamark:restricted_area:category", "nature_reserve"), ("seamark:restricted_area:restriction", "no_entry;no_anchoring")]);
+        let mut e = node(&[
+            ("seamark:type", "restricted_area"),
+            ("seamark:restricted_area:category", "nature_reserve"),
+            ("seamark:restricted_area:restriction", "no_entry;no_anchoring"),
+        ]);
         e.osm_type = OsmType::Way;
         e.geom = OsmGeom::Line(sq.clone());
         let f = map_element(&e, &mut st);
@@ -1688,7 +1655,12 @@ mod tests {
         assert_eq!(f[0].attr("CATGAT"), Some(&Val::Int(4)));
         let (f, _) = map(&[("waterway", "lock_gate")]);
         assert_eq!(f[0].attr("CATGAT"), Some(&Val::Int(4)));
-        let (f, _) = map(&[("seamark:type", "bridge"), ("seamark:bridge:category", "opening;bascule"), ("seamark:bridge:clearance_height", "18.5 m"), ("seamark:bridge:clearance_height_closed", "4")]);
+        let (f, _) = map(&[
+            ("seamark:type", "bridge"),
+            ("seamark:bridge:category", "opening;bascule"),
+            ("seamark:bridge:clearance_height", "18.5 m"),
+            ("seamark:bridge:clearance_height_closed", "4"),
+        ]);
         assert_eq!(f[0].attr("CATBRG"), Some(&Val::Str("[2,5]".into())));
         assert_eq!(f[0].attr("VERCLR"), Some(&Val::Num(18.5)));
         assert_eq!(f[0].attr("VERCCL"), Some(&Val::Num(4.0)));
@@ -1710,13 +1682,19 @@ mod tests {
 
     #[test]
     fn harbour_facilities() {
-        let (f, _) = map(&[("seamark:type", "small_craft_facility"), ("seamark:small_craft_facility:category", "fuel_station;water_tap;pump-out")]);
+        let (f, _) =
+            map(&[("seamark:type", "small_craft_facility"), ("seamark:small_craft_facility:category", "fuel_station;water_tap;pump-out")]);
         assert_eq!(f[0].attr("CATSCF"), Some(&Val::Str("[13,12,26]".into())));
         let (f, _) = map(&[("seamark:type", "harbour"), ("seamark:harbour:category", "marina")]);
         assert_eq!(f[0].attr("CATHAF"), Some(&Val::Str("[5]".into())));
         let (f, _) = map(&[("seamark:type", "anchorage"), ("seamark:anchorage:category", "small_craft")]);
         assert_eq!(f[0].attr("CATACH"), Some(&Val::Str("[7]".into())));
-        let (f, _) = map(&[("seamark:type", "fog_signal"), ("seamark:fog_signal:category", "horn"), ("seamark:fog_signal:period", "30"), ("seamark:fog_signal:range", "2")]);
+        let (f, _) = map(&[
+            ("seamark:type", "fog_signal"),
+            ("seamark:fog_signal:category", "horn"),
+            ("seamark:fog_signal:period", "30"),
+            ("seamark:fog_signal:range", "2"),
+        ]);
         assert_eq!(f[0].attr("CATFOG"), Some(&Val::Int(10)));
         assert_eq!(f[0].attr("VALMXR"), Some(&Val::Num(2.0)));
     }

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::mvt::Layer;
 use crate::sprites::Icon;
-use crate::style::{self, Dash, TextRun, PALETTE_LEN};
+use crate::style::{self, Dash, PALETTE_LEN, TextRun};
 use catalogue::Catalogue;
 use fc::Fc;
 use instr::{Item, LineRef, Prim as IPrim};
@@ -36,12 +36,44 @@ const FIRST: u32 = 32;
 
 /// A drawable piece of one feature, ready for the scene builder.
 pub enum Out {
-    Fill { prio: u16, color: u32 },
-    Stroke { prio: u16, color: u32, width: f32, dash: Dash },
-    PatLine { order: u16, icon: Icon, width: f32, min_zoom: f32 },
-    PatFill { order: u16, icon: Icon, min_zoom: f32 },
-    Sprite { order: u16, icon: Icon, rotate: f32, scale: f32, min_zoom: f32 },
-    Label { runs: Vec<TextRun>, color: u32, prio: u16, min_zoom: f32, offset: [f32; 2], align: [f32; 2] },
+    Fill {
+        prio: u16,
+        color: u32,
+    },
+    Stroke {
+        prio: u16,
+        color: u32,
+        width: f32,
+        dash: Dash,
+    },
+    PatLine {
+        order: u16,
+        icon: Icon,
+        width: f32,
+        min_zoom: f32,
+    },
+    PatFill {
+        order: u16,
+        icon: Icon,
+        min_zoom: f32,
+    },
+    /// `map`: `rotate` is from north, so the icon turns with the chart.
+    Sprite {
+        order: u16,
+        icon: Icon,
+        rotate: f32,
+        map: bool,
+        scale: f32,
+        min_zoom: f32,
+    },
+    Label {
+        runs: Vec<TextRun>,
+        color: u32,
+        prio: u16,
+        min_zoom: f32,
+        offset: [f32; 2],
+        align: [f32; 2],
+    },
 }
 
 /// The drawables of one source feature: (layer index, feature index, outs).
@@ -308,7 +340,7 @@ impl S101 {
         let lat = (std::f64::consts::PI * (1.0 - 2.0 * (tile.2 as f64 + 0.5) / n)).sinh().atan();
         let zoom_of = |s: Option<f64>| s.map_or(0.0, |s| (279_541_132.0 * lat.cos() / s).log2() as f32);
 
-        let dump = std::env::var("RUSTCPN_S101_DUMP").is_ok_and(|v| v == format!("{}/{}/{}", tile.0, tile.1, tile.2));
+        let dump = crate::debug::debug().s101_dump.as_deref().is_some_and(|v| v == format!("{}/{}/{}", tile.0, tile.1, tile.2));
         let mut out = Vec::with_capacity(ctx.out.len());
         for (fi, instr) in &ctx.out {
             let f = &ctx.feats[*fi];
@@ -375,9 +407,9 @@ impl S101 {
                     }
                 }
             },
-            IPrim::Point { symbol, rotation, scale, .. } if !lines_only => {
+            IPrim::Point { symbol, rotation, geo, scale, .. } if !lines_only => {
                 if let Some(icon) = self.sheets.icons.get(&format!("sym:{symbol}")) {
-                    outs.push(Out::Sprite { order, icon: *icon, rotate: *rotation, scale: *scale, min_zoom });
+                    outs.push(Out::Sprite { order, icon: *icon, rotate: *rotation, map: *geo, scale: *scale, min_zoom });
                 }
             }
             IPrim::Text { text, offset, color, size, align } if !lines_only => {

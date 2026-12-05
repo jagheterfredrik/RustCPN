@@ -1,395 +1,69 @@
-//! The tool panel drawn with egui on top of the chart: place search, saved
-//! positions and the A→B route planner, plus their markers on the map and the
-//! right-click menu.
+//! The desktop tool panel drawn with egui on top of the chart: place search,
+//! saved positions and the A→B route planner, Settings, the right-click menu,
+//! "What's here?" and the chart key. The state it shows is in `state`.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Instant;
 
-use egui::{Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, Vec2};
+use egui::{Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::debug::debug;
+use crate::draw::{A_COL, B_COL, BM_COL, ROUTE, WARN_COL, apply_theme, compass, compass_label, house, star};
 use crate::geo;
-use crate::render::{GpuOptions, MSAA_CHOICES};
-use crate::route::{self, DepthGrid};
-use crate::scene::{Proj, Scene};
-use crate::search::Index;
-use crate::Camera;
+use crate::persist::{DEFAULTS, PANEL_MAX, PANEL_MIN};
+use crate::render::MSAA_CHOICES;
+use crate::state::{Marker, RouteState, Tools, View};
+use crate::units::{self, M_PER_NM, fmt_duration, fmt_nm};
 
-/// A named point on the chart, in world units.
-#[derive(Clone)]
-pub struct Marker {
-    pub name: String,
-    pub world: [f64; 2],
-}
-
-pub struct Bookmark {
-    pub name: String,
-    pub lat: f64,
-    pub lon: f64,
-}
-
-/// What `Tools::route_view` reports. The path is in world units, start and
-/// end included.
-/// Water near a route that is deep enough (`Tools::safe_zone`): per grid
-/// row, runs of cells `[x0, x1]`.
-pub struct SafeZone {
-    pub rows: HashMap<i64, Vec<(i64, i64)>>,
-    /// World units per cell.
-    pub cs: f64,
-    /// Its area with a smooth outline: triangles, world units.
-    pub tris: Vec<[f64; 2]>,
-}
-
-/// Triangles covering the cells in `rows`, with corners rounded: the grid is
-/// blurred a little (a 4×4 B-spline kernel) and the 0.5 contour traced with
-/// marching squares, interpolated along the cell edges. Inner squares are
-/// merged into one quad per run.
-fn smooth_outline(rows: &HashMap<i64, Vec<(i64, i64)>>, cs: f64) -> Vec<[f64; 2]> {
-    const W: [f32; 4] = [1.0, 3.0, 3.0, 1.0];
-    let mut out = Vec::new();
-    let Some((&y_lo, &y_hi)) = rows.keys().min().zip(rows.keys().max()) else { return out };
-    // Blurred value at grid vertex (x, j): cells x-2..x+1, j-2..j+1.
-    let row_vals = |j: i64| -> (i64, Vec<f32>) {
-        let mut lo = i64::MAX;
-        let mut hi = i64::MIN;
-        for y in j - 2..=j + 1 {
-            if let Some(r) = rows.get(&y) {
-                lo = lo.min(r[0].0);
-                hi = hi.max(r[r.len() - 1].1);
-            }
-        }
-        if lo > hi {
-            return (0, Vec::new());
-        }
-        let (x0, x1) = (lo - 1, hi + 2);
-        let mut v = vec![0f32; (x1 - x0 + 1) as usize];
-        for (b, y) in (j - 2..=j + 1).enumerate() {
-            let Some(r) = rows.get(&y) else { continue };
-            for &(s, e) in r {
-                for cx in s..=e {
-                    for (a, wa) in W.iter().enumerate() {
-                        let vx = cx + 2 - a as i64;
-                        if vx >= x0 && vx <= x1 {
-                            v[(vx - x0) as usize] += wa * W[b] / 64.0;
-                        }
-                    }
-                }
-            }
-        }
-        (x0, v)
-    };
-    let at = |r: &(i64, Vec<f32>), x: i64| -> f32 {
-        let i = x - r.0;
-        if i < 0 || i as usize >= r.1.len() { 0.0 } else { r.1[i as usize] }
-    };
-    let w = |x: f64, y: f64| [x * cs, y * cs];
-    let mut prev = row_vals(y_lo - 1);
-    for j in y_lo - 1..=y_hi + 1 {
-        let cur = row_vals(j + 1);
-        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for r in [&prev, &cur] {
-            if !r.1.is_empty() {
-                lo = lo.min(r.0);
-                hi = hi.max(r.0 + r.1.len() as i64 - 1);
-            }
-        }
-        let mut run: Option<i64> = None;
-        let (yt, yb) = (j as f64, (j + 1) as f64);
-        let flush = |run: &mut Option<i64>, x: i64, out: &mut Vec<[f64; 2]>| {
-            if let Some(s) = run.take() {
-                let (a, b, c, d) = (w(s as f64, yt), w(x as f64, yt), w(x as f64, yb), w(s as f64, yb));
-                out.extend([a, b, c, a, c, d]);
-            }
-        };
-        let mut x = lo;
-        while x < hi {
-            // Corners: top-left, top-right, bottom-right, bottom-left.
-            let v = [at(&prev, x), at(&prev, x + 1), at(&cur, x + 1), at(&cur, x)];
-            let n = v.iter().filter(|&&v| v >= 0.5).count();
-            if n == 4 {
-                run.get_or_insert(x);
-                x += 1;
-                continue;
-            }
-            flush(&mut run, x, &mut out);
-            if n > 0 {
-                let c = [(x as f64, yt), ((x + 1) as f64, yt), ((x + 1) as f64, yb), (x as f64, yb)];
-                let saddle = n == 2 && (v[0] >= 0.5) == (v[2] >= 0.5);
-                let joined = (v.iter().sum::<f32>() / 4.0) >= 0.5;
-                let mut poly: Vec<[f64; 2]> = Vec::new();
-                let mut pieces: Vec<Vec<[f64; 2]>> = Vec::new();
-                for i in 0..4 {
-                    let k = (i + 1) % 4;
-                    if v[i] >= 0.5 {
-                        poly.push(w(c[i].0, c[i].1));
-                    }
-                    if (v[i] >= 0.5) != (v[k] >= 0.5) {
-                        let t = ((0.5 - v[i]) / (v[k] - v[i])) as f64;
-                        poly.push(w(c[i].0 + (c[k].0 - c[i].0) * t, c[i].1 + (c[k].1 - c[i].1) * t));
-                        if saddle && !joined && v[k] < 0.5 {
-                            // Two separate corners: close this one.
-                            pieces.push(std::mem::take(&mut poly));
-                        }
-                    }
-                }
-                if !poly.is_empty() {
-                    if let Some(first) = pieces.first_mut().filter(|_| saddle && !joined) {
-                        // The walk started inside the first corner's piece.
-                        let mut p = std::mem::take(&mut poly);
-                        p.append(first);
-                        *first = p;
-                    } else {
-                        pieces.push(poly);
-                    }
-                }
-                for p in pieces {
-                    for i in 1..p.len().saturating_sub(1) {
-                        out.extend([p[0], p[i], p[i + 1]]);
-                    }
-                }
-            }
-            x += 1;
-        }
-        flush(&mut run, x, &mut out);
-        prev = cur;
-    }
-    out
-}
-
-impl SafeZone {
-    pub fn contains(&self, w: [f64; 2]) -> bool {
-        let (x, y) = ((w[0] / self.cs).floor() as i64, (w[1] / self.cs).floor() as i64);
-        self.rows.get(&y).is_some_and(|r| r.iter().any(|&(a, b)| a <= x && x <= b))
-    }
-}
-
-pub enum RouteView<'a> {
-    None,
-    Planning,
-    Failed(&'a str),
-    Done { path: &'a [[f64; 2]], distance_m: f64, sail_s: f64, wait_s: f64 },
-}
-
-enum RouteState {
-    Idle,
-    Busy,
-    Done { plan: Plan, world: Vec<[f64; 2]>, wps: Vec<[f64; 2]>, ms: f64, alt: Option<Alt> },
-    Failed(String),
-}
-
-/// The other route on offer when the planned one uses a narrow passage.
-struct Alt {
-    plan: Plan,
-    world: Vec<[f64; 2]>,
-    /// This one avoids narrow passages (else it is the one through them,
-    /// and the route shown avoids them).
-    avoids: bool,
-}
-
-/// A planned route as the panel shows it. Points are (lat, lon).
-pub struct Plan {
-    /// Full track, start and end included.
-    pub path: Vec<(f64, f64)>,
-    pub distance_m: f64,
-    pub sail_s: f64,
-    pub wait_s: f64,
-    /// Locks passed, in order.
-    pub locks: Vec<LockPass>,
-    pub warnings: Vec<String>,
-    /// Metres on charted waterways.
-    pub fairway_m: f64,
-    /// Connector legs from A / B to navigable water (0 if not moved).
-    pub connect_m: (f64, f64),
-    pub expanded: usize,
-}
-
-pub struct LockPass {
-    pub name: String,
-    pub lat: f64,
-    pub lon: f64,
-    pub wait_s: f64,
-}
-
-type Waker = Arc<dyn Fn() + Send + Sync>;
-
-pub struct Tools {
-    index: Index,
-    grid: Arc<DepthGrid>,
-
-    query: String,
-    results: Vec<usize>,
-    results_for: String,
-    coord_hit: Option<(f64, f64)>,
-    sel: usize,
-    focus_search: bool,
+/// The desktop panel's widget state: search box, A/B fields, tabs, the
+/// Settings card, the right-click menu, "What's here?" and the chart key.
+/// Kept in `Tools` (as `panel`) but only this module and the overlay touch it.
+pub(crate) struct Panel {
+    pub(crate) query: String,
+    pub(crate) results: Vec<usize>,
+    pub(crate) results_for: String,
+    pub(crate) coord_hit: Option<(f64, f64)>,
+    pub(crate) sel: usize,
+    pub(crate) focus_search: bool,
     /// Enter was pressed in the search box this frame.
-    search_enter: bool,
+    pub(crate) search_enter: bool,
     /// Last search result picked, marked on the chart.
-    highlight: Option<Marker>,
+    pub(crate) highlight: Option<Marker>,
     /// The panel is shown, and which tab.
-    panel_open: bool,
-    tab: Tab,
+    pub(crate) panel_open: bool,
+    pub(crate) tab: Tab,
     /// A or B was set from Saved or search: show the Route tab once the
     /// route has been planned.
-    show_route_when_done: bool,
+    pub(crate) show_route_when_done: bool,
     /// From / To fields: their text, the one being typed in, and its
     /// matches (place indices, or a position), for the text `ab_for`.
-    ab_text: [String; 2],
-    ab_edit: Option<usize>,
-    ab_for: String,
-    ab_results: Vec<usize>,
-    ab_coord: Option<(f64, f64)>,
-    ab_sel: usize,
-
-    bookmarks: Vec<Bookmark>,
-    bm_path: Option<PathBuf>,
-    renaming: Option<usize>,
-    /// Where settings are saved (None: don't), and what was last saved.
-    settings_path: Option<PathBuf>,
-    saved: Option<Settings>,
-    /// Day/night as loaded from the settings (applied by the caller).
-    loaded_night: Option<bool>,
-    /// "Advanced routing" is open.
-    advanced_open: bool,
-    /// Panel width (logical px), dragged at its right edge, and where its
-    /// right edge was last drawn (for the status bar beside it).
-    panel_w: f32,
-    panel_right: f32,
+    pub(crate) ab_text: [String; 2],
+    pub(crate) ab_edit: Option<usize>,
+    pub(crate) ab_for: String,
+    pub(crate) ab_results: Vec<usize>,
+    pub(crate) ab_coord: Option<(f64, f64)>,
+    pub(crate) ab_sel: usize,
+    /// The saved place being renamed.
+    pub(crate) renaming: Option<usize>,
+    /// Where the panel's right edge was last drawn (for the status bar
+    /// beside it).
+    pub(crate) panel_right: f32,
     /// Settings is open, and which of its tabs.
-    settings_open: bool,
-    settings_tab: SetTab,
-    /// GPU settings as chosen; the caller applies `msaa` live and
-    /// `high_performance` at the next start.
-    pub gpu_opts: GpuOptions,
-    /// The GPU as it is running (filled in by the caller).
-    pub gpu: GpuStatus,
-
-    a: Option<Marker>,
-    b: Option<Marker>,
-    /// Colour of the route line (the phone layout draws it blue).
-    pub(crate) route_col: Color32,
-    /// Planner settings.
-    min_depth: f64,
-    /// Preferred depth (m; 0 = off).
-    pref_depth: f64,
-    shore_m: f64,
-    /// Fairway preference: % cheaper on charted waterways.
-    fairway_pct: f32,
-    use_areas: bool,
-    use_tracks: bool,
-    /// Corner smoothing: % extra cost a straightening shortcut may add.
-    smooth_pct: f32,
-    speed_kn: f64,
-    lock_wait_min: f64,
-    /// Least width of a narrow passage (m).
-    narrow_width_m: f64,
-    proj: Proj,
-    route: RouteState,
-    job: u64,
-    tx: mpsc::Sender<(u64, Result<(Plan, Option<Plan>), String>, f64)>,
-    rx: mpsc::Receiver<(u64, Result<(Plan, Option<Plan>), String>, f64)>,
-    /// Wakes the event loop when a background route finishes.
-    pub waker: Option<Waker>,
-    /// Plan routes on the calling thread (headless screenshots).
-    pub sync: bool,
-    /// Shade grid cells too shallow for the current draught (--grid).
-    pub debug_grid: bool,
-
+    pub(crate) settings_open: bool,
+    pub(crate) settings_tab: SetTab,
     /// Right-click menu: screen position and world point.
-    menu: Option<(Pos2, [f64; 2])>,
-    night: Option<bool>,
-
-    /// Chart datasets to pick from (names), the one shown, and the one
-    /// being loaded. `chart_request` is set when the user picks another.
-    pub charts: Vec<String>,
-    pub chart_sel: usize,
-    pub chart_loading: Option<usize>,
-    pub chart_request: Option<usize>,
-    pub chart_error: Option<String>,
-    /// Style menu entries, the one in use, the one loading, and a new pick.
-    pub styles: Vec<String>,
-    pub style_sel: usize,
-    pub style_loading: Option<usize>,
-    pub style_request: Option<usize>,
-    /// Chart and style folders (None: automatic). `folders_changed` is set
-    /// when the user picks another, for the caller to look again;
-    /// `folder_note` is what the caller found there, if worth saying.
-    pub charts_dir: Option<PathBuf>,
-    pub styles_dir: Option<PathBuf>,
-    pub folders_changed: bool,
-    pub folder_note: Option<String>,
+    pub(crate) menu: Option<(Pos2, [f64; 2])>,
+    /// "What's here?": the point, where the window opens, and the objects.
+    pub(crate) what: Option<([f64; 2], Pos2, Vec<crate::identify::Info>)>,
+    /// The chart key window, and what it last listed for which view rect.
+    pub(crate) key_open: bool,
+    pub(crate) key: Option<([f64; 4], f64, Option<Vec<crate::identify::KeyEntry>>)>,
+    /// Night colours as last applied to egui.
+    pub(crate) night: Option<bool>,
 }
 
-/// What the renderer reports back for the Settings window.
-#[derive(Default)]
-pub struct GpuStatus {
-    pub name: String,
-    /// Supported MSAA sample counts.
-    pub msaa_counts: Vec<u32>,
-    /// GPU preference the renderer was started with.
-    pub started_high_performance: bool,
-    /// MSAA count in use (differs from the setting with --msaa, or when
-    /// the GPU lacks the chosen count).
-    pub active_msaa: u32,
-}
-
-/// Per-frame access to the camera and data.
-pub struct View<'a> {
-    pub cam: &'a mut Camera,
-    pub scene: &'a Scene,
-    /// Logical viewport size.
-    pub vp: [f64; 2],
-    /// Night colours; the panel's day/night button flips it.
-    pub night: &'a mut bool,
-}
-
-impl View<'_> {
-    pub(crate) fn project(&self, w: [f64; 2]) -> Pos2 {
-        Pos2::new(
-            ((w[0] - self.cam.center[0]) * self.cam.scale + self.vp[0] / 2.0) as f32,
-            ((w[1] - self.cam.center[1]) * self.cam.scale + self.vp[1] / 2.0) as f32,
-        )
-    }
-    pub(crate) fn latlon(&self, w: [f64; 2]) -> (f64, f64) {
-        let (lon, lat) = self.scene.to_lonlat(w);
-        (lat, lon)
-    }
-    fn world(&self, lat: f64, lon: f64) -> [f64; 2] {
-        crate::lonlat_to_world(self.scene, lon, lat)
-    }
-    pub(crate) fn fly_to(&mut self, w: [f64; 2], min_zoom: f64) {
-        self.cam.center = w;
-        if self.cam.zoom() < min_zoom {
-            self.cam.set_zoom(min_zoom);
-        }
-    }
-    fn pos_text(&self, w: [f64; 2]) -> String {
-        let (lat, lon) = self.latlon(w);
-        geo::fmt_pos(lat, lon)
-    }
-}
-
-const ROUTE: Color32 = Color32::from_rgb(200, 0, 160);
-const A_COL: Color32 = Color32::from_rgb(20, 150, 60);
-const B_COL: Color32 = Color32::from_rgb(210, 40, 40);
-const BM_COL: Color32 = Color32::from_rgb(240, 170, 0);
-const HL_COL: Color32 = Color32::from_rgb(0, 120, 255);
-const WARN_COL: Color32 = Color32::from_rgb(220, 120, 0);
-
-impl Tools {
-    /// `load_settings`: start from the saved settings (off for headless
-    /// runs, so their output doesn't depend on what was saved).
-    pub fn new(index: Index, grid: DepthGrid, proj: Proj, load_settings: bool) -> Tools {
-        let (tx, rx) = mpsc::channel();
-        let bm_path = config_file("RUSTCPN_BOOKMARKS", "bookmarks.json");
-        let bookmarks = bm_path.as_ref().map(|p| load_bookmarks(p)).unwrap_or_default();
-        let settings_path = config_file("RUSTCPN_SETTINGS", "settings.json");
-        let loaded = if load_settings { settings_path.as_deref().and_then(read_settings) } else { None };
-        let mut t = Tools {
-            index,
-            grid: Arc::new(grid),
+impl Panel {
+    pub(crate) fn new() -> Panel {
+        Panel {
             query: String::new(),
             results: Vec::new(),
             results_for: String::new(),
@@ -407,602 +81,91 @@ impl Tools {
             ab_results: Vec::new(),
             ab_coord: None,
             ab_sel: 0,
-            bookmarks,
-            bm_path,
             renaming: None,
-            settings_path,
-            saved: None,
-            loaded_night: None,
-            advanced_open: false,
-            panel_w: DEFAULTS.panel_w,
             panel_right: EDGE + DEFAULTS.panel_w,
             settings_open: false,
             settings_tab: SetTab::Routing,
-            gpu_opts: GpuOptions { msaa: DEFAULTS.msaa, high_performance: DEFAULTS.high_performance },
-            gpu: GpuStatus::default(),
-            a: None,
-            b: None,
-            route_col: ROUTE,
-            min_depth: DEFAULTS.min_depth,
-            pref_depth: DEFAULTS.pref_depth,
-            shore_m: DEFAULTS.shore_m,
-            fairway_pct: DEFAULTS.fairway_pct,
-            use_areas: DEFAULTS.use_areas,
-            use_tracks: DEFAULTS.use_tracks,
-            smooth_pct: DEFAULTS.smooth_pct,
-            speed_kn: DEFAULTS.speed_kn,
-            lock_wait_min: DEFAULTS.lock_wait_min,
-            narrow_width_m: DEFAULTS.narrow_width_m,
-            proj,
-            route: RouteState::Idle,
-            job: 0,
-            tx,
-            rx,
-            waker: None,
-            sync: false,
-            debug_grid: false,
             menu: None,
+            what: None,
+            key_open: debug().key,
+            key: None,
             night: None,
-            charts: Vec::new(),
-            chart_sel: 0,
-            chart_loading: None,
-            chart_request: None,
-            chart_error: None,
-            styles: Vec::new(),
-            style_sel: 0,
-            style_loading: None,
-            style_request: None,
-            charts_dir: None,
-            styles_dir: None,
-            folders_changed: false,
-            folder_note: None,
-        };
-        if let Some(st) = loaded {
-            t.apply(&st);
-            t.loaded_night = Some(st.night);
-            t.saved = Some(st);
-        }
-        t
-    }
-
-    fn current_settings(&self, night: bool) -> Settings {
-        Settings {
-            min_depth: self.min_depth,
-            pref_depth: self.pref_depth,
-            shore_m: self.shore_m,
-            fairway_pct: self.fairway_pct,
-            use_areas: self.use_areas,
-            use_tracks: self.use_tracks,
-            smooth_pct: self.smooth_pct,
-            speed_kn: self.speed_kn,
-            lock_wait_min: self.lock_wait_min,
-            narrow_width_m: self.narrow_width_m,
-            night,
-            advanced_open: self.advanced_open,
-            panel_w: self.panel_w,
-            msaa: self.gpu_opts.msaa,
-            high_performance: self.gpu_opts.high_performance,
-            charts_dir: self.charts_dir.clone(),
-            styles_dir: self.styles_dir.clone(),
         }
     }
 
-    fn apply(&mut self, s: &Settings) {
-        self.min_depth = s.min_depth;
-        self.pref_depth = s.pref_depth;
-        self.shore_m = s.shore_m;
-        self.fairway_pct = s.fairway_pct;
-        self.use_areas = s.use_areas;
-        self.use_tracks = s.use_tracks;
-        self.smooth_pct = s.smooth_pct;
-        self.speed_kn = s.speed_kn;
-        self.lock_wait_min = s.lock_wait_min;
-        self.narrow_width_m = s.narrow_width_m;
-        self.advanced_open = s.advanced_open;
-        self.panel_w = s.panel_w;
-        self.gpu_opts = GpuOptions { msaa: s.msaa, high_performance: s.high_performance };
-        self.charts_dir = s.charts_dir.clone();
-        self.styles_dir = s.styles_dir.clone();
-    }
-
-    /// Night mode from the saved settings, if any.
-    pub fn saved_night(&self) -> Option<bool> {
-        self.loaded_night
-    }
-
-    /// Writes the settings when they changed (not in the middle of a drag).
-    fn save_settings(&mut self, ctx: &egui::Context, night: bool) {
-        let Some(p) = self.settings_path.clone() else { return };
-        if ctx.is_using_pointer() {
-            return;
-        }
-        let cur = self.current_settings(night);
-        if self.saved.as_ref() == Some(&cur) {
-            return;
-        }
-        if let Err(e) = write_settings(&p, &cur) {
-            eprintln!("could not save settings to {}: {e}", p.display());
-        }
-        self.saved = Some(cur);
-    }
-
-    /// Don't write bookmark changes to disk (headless runs).
-    pub fn no_persist(&mut self) {
-        self.bm_path = None;
-        self.settings_path = None;
-    }
-
-    /// Minutes per lock.
-    pub fn set_lock_wait(&mut self, min: f64) {
-        self.lock_wait_min = min;
-    }
-    /// Preferred depth (0 = off).
-    pub fn set_pref_depth(&mut self, m: f64) {
-        self.pref_depth = m;
-    }
-    pub fn set_min_depth(&mut self, m: f64) {
-        self.min_depth = m;
-    }
-    /// Least width of a narrow passage (m).
-    pub fn set_narrow_width(&mut self, metres: f64) {
-        self.narrow_width_m = metres;
-    }
-    pub fn set_shore(&mut self, metres: f64) {
-        self.shore_m = metres;
-    }
-    /// Fairway preference (% cheaper; 0 = off).
-    pub fn set_fairway_pref(&mut self, pct: f32) {
-        self.fairway_pct = pct;
-    }
-    /// Corner smoothing (% extra cost allowed).
-    pub fn set_smoothing(&mut self, pct: f32) {
-        self.smooth_pct = pct;
-    }
-
-    pub fn set_query(&mut self, q: &str) {
-        self.query = q.to_string();
-    }
-
-    /// Switch to another chart's search index and depth grid. Markers keep
-    /// their positions on the globe and the route is planned again.
-    pub fn set_data(&mut self, index: Index, grid: DepthGrid, proj: Proj) {
-        let (old, new) = (self.proj, proj);
-        let remap = |m: &mut Marker| {
-            let (lon, lat) = old.to_lonlat(m.world);
-            m.world = new.to_world(lon, lat);
-        };
-        self.a.as_mut().map(remap);
-        self.b.as_mut().map(remap);
-        self.highlight.as_mut().map(remap);
-        self.index = index;
-        self.grid = Arc::new(grid);
-        self.proj = new;
+    /// Another chart: its search results and the menu point are stale.
+    pub(crate) fn chart_changed(&mut self) {
         self.results.clear();
         self.results_for = String::new();
         self.menu = None;
-        self.request_route();
     }
 
-    /// A chart or style is loading.
-    fn loading(&self) -> bool {
-        self.chart_loading.is_some() || self.style_loading.is_some()
-    }
-
-    /// Ask for the next chart in the list (the C key).
-    pub fn next_chart(&mut self) {
-        if self.charts.len() > 1 && !self.loading() {
-            self.chart_request = Some((self.chart_sel + 1) % self.charts.len());
+    /// A route came in: show it if A or B was just picked from Saved or search.
+    pub(crate) fn route_done(&mut self) {
+        if std::mem::take(&mut self.show_route_when_done) {
+            self.tab = Tab::Route;
+            self.query.clear();
         }
     }
+}
 
-    pub fn set_route(&mut self, a: Marker, b: Marker) {
-        self.a = Some(a);
-        self.b = Some(b);
-        self.request_route();
-    }
-
-    /// Sets the start (`to` false) or the destination of the route and plans
-    /// it once both are set.
-    pub fn set_end(&mut self, to: bool, m: Marker) {
-        if to { self.b = Some(m) } else { self.a = Some(m) }
-        self.request_route();
-    }
-
-    /// Whether the start and the destination are set.
-    pub fn ends(&self) -> (bool, bool) {
-        (self.a.is_some(), self.b.is_some())
-    }
-
-    /// The safe zone along the route: within `half_m` either side, the water at least
-    /// the safe depth deep from which both the nearest point
-    /// on the route and the next waypoint can be reached in a straight line
-    /// without crossing land or shallows. Bays round a corner from the route,
-    /// and water from which the course to the next waypoint is blocked, are
-    /// left out. None without a route.
-    pub(crate) fn safe_zone(&self, half_m: f64) -> Option<SafeZone> {
-        let RouteState::Done { world: path, .. } = &self.route else { return None };
-        if path.len() < 2 {
-            return None;
-        }
-        let t0 = Instant::now();
-        let cs = DepthGrid::cell_size();
-        let (_, lat) = self.proj.to_lonlat(path[0]);
-        let cell_m = 40_075_016.686 * lat.to_radians().cos() / (1u64 << self.proj.zoom) as f64 * (cs / crate::scene::TILE);
-        let r = half_m / cell_m;
-        let need = route::depth_code(self.min_depth).max(1);
-        let grid = &self.grid;
-        let ok = |c: (i64, i64)| grid.at(c.0, c.1) & route::DEPTH >= need;
-        // The route in cell units.
-        let pts: Vec<[f64; 2]> = path.iter().map(|w| [w[0] / cs, w[1] / cs]).collect();
-        // Every cell within r of the route: its distance, nearest point and
-        // the leg that is on (the nearest).
-        let mut near: HashMap<(i64, i64), (f64, f64, [f64; 2], usize)> = HashMap::new();
-        for (leg, w) in pts.windows(2).enumerate() {
-            let (a, b) = (w[0], w[1]);
-            let ab = [b[0] - a[0], b[1] - a[1]];
-            let l2 = ab[0] * ab[0] + ab[1] * ab[1];
-            let (x0, x1) = ((a[0].min(b[0]) - r).floor() as i64, (a[0].max(b[0]) + r).ceil() as i64);
-            let (y0, y1) = ((a[1].min(b[1]) - r).floor() as i64, (a[1].max(b[1]) + r).ceil() as i64);
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let p = [x as f64 + 0.5, y as f64 + 0.5];
-                    let t = if l2 > 0.0 { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
-                    let foot = [a[0] + ab[0] * t, a[1] + ab[1] * t];
-                    let d = (p[0] - foot[0]).hypot(p[1] - foot[1]);
-                    if d <= r {
-                        let e = near.entry((x, y)).or_insert((f64::MAX, d, foot, leg));
-                        if d < e.0 {
-                            *e = (d, d, foot, leg);
-                        }
-                    }
-                }
-            }
-        }
-        // A cell is in if it is deep enough and a straight line from it
-        // reaches both its nearest point on the route and its leg's
-        // waypoint through deep water only. The route's own cells count as
-        // deep even where they are not (harbour ends).
-        let on_route: std::collections::HashSet<(i64, i64)> = near.iter().filter(|(_, n)| n.1 < 0.75).map(|(&c, _)| c).collect();
-        let pass = |c: (i64, i64)| ok(c) || on_route.contains(&c);
-        // Every cell a line from cell `c`'s centre to point `t` crosses
-        // (sampled finely enough not to slip between diagonal cells).
-        let clear = |c: (i64, i64), t: [f64; 2]| {
-            let p = [c.0 as f64 + 0.5, c.1 as f64 + 0.5];
-            let n = ((t[0] - p[0]).hypot(t[1] - p[1]) / 0.3).ceil() as usize;
-            (1..=n).all(|i| {
-                let f = i as f64 / n as f64;
-                let q = ((p[0] + (t[0] - p[0]) * f).floor() as i64, (p[1] + (t[1] - p[1]) * f).floor() as i64);
-                q == c || pass(q)
-            })
-        };
-        let near_d: HashMap<(i64, i64), f64> = near.iter().map(|(&c, &(_, d, _, _))| (c, d)).collect();
-        // Long lines to far waypoints add up: spread over the cores.
-        use rayon::prelude::*;
-        let cand: Vec<((i64, i64), f64, [f64; 2], usize)> = near.iter().map(|(&c, &(_, d, f, leg))| (c, d, f, leg)).collect();
-        let mut inside: std::collections::HashSet<(i64, i64)> = cand
-            .par_iter()
-            .filter(|&&(c, d, foot, leg)| d < 0.75 || (ok(c) && clear(c, foot) && clear(c, pts[leg + 1])))
-            .map(|&(c, ..)| c)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect();
-        // Close gaps up to ~4 cells (40 m): thin shadows cast by small
-        // shoals are noise rather than water to keep out of. Only deep
-        // cells within reach are added.
-        let n8 = |c: (i64, i64)| [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)].map(|d| (c.0 + d.0, c.1 + d.1));
-        let mut grown = inside.clone();
-        for _ in 0..2 {
-            let edge: Vec<(i64, i64)> = grown.iter().flat_map(|&c| n8(c)).filter(|n| !grown.contains(n) && near_d.contains_key(n) && ok(*n)).collect();
-            grown.extend(edge);
-        }
-        for _ in 0..2 {
-            let gone: Vec<(i64, i64)> = grown.iter().copied().filter(|&c| n8(c).iter().any(|n| !grown.contains(n))).collect();
-            for c in gone {
-                grown.remove(&c);
-            }
-        }
-        inside.extend(grown);
-        let mut cells: Vec<(i64, i64)> = inside.into_iter().map(|(x, y)| (y, x)).collect();
-        cells.sort_unstable();
-        let mut rows: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-        for (y, x) in cells {
-            let runs = rows.entry(y).or_default();
-            match runs.last_mut() {
-                Some(r) if r.1 + 1 == x => r.1 = x,
-                _ => runs.push((x, x)),
-            }
-        }
-        let tris = smooth_outline(&rows, cs);
-        if std::env::var_os("RUSTCPN_DEBUG_ZONE").is_some() {
-            eprintln!("safe zone {half_m} m: {} rows, {} triangles in {:.0} ms", rows.len(), tris.len() / 3, t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        Some(SafeZone { rows, cs, tris })
-    }
-
-    /// The destination's name, if set.
-    pub fn dest_name(&self) -> Option<&str> {
-        self.b.as_ref().map(|m| m.name.as_str())
-    }
-
-    pub fn clear_route(&mut self) {
-        self.a = None;
-        self.b = None;
-        self.job += 1;
-        self.route = RouteState::Idle;
-    }
-
-    /// Takes in a route planned in the background (the panel does this
-    /// itself; other layouts call it each frame).
-    pub fn poll(&mut self) {
-        self.poll_route();
-    }
-
-    /// The route as planned so far.
-    pub fn route_view(&self) -> RouteView<'_> {
-        match &self.route {
-            RouteState::Idle => RouteView::None,
-            RouteState::Busy => RouteView::Planning,
-            RouteState::Failed(e) => RouteView::Failed(e),
-            RouteState::Done { plan, world, .. } => RouteView::Done { path: world, distance_m: plan.distance_m, sail_s: plan.sail_s, wait_s: plan.wait_s },
-        }
-    }
-
-    /// Planning speed (knots).
-    pub fn speed_kn(&self) -> f64 {
-        self.speed_kn
-    }
-
-    /// One-paragraph description of the current route (headless runs).
-    pub fn route_summary(&self) -> Option<String> {
-        match &self.route {
-            RouteState::Done { plan, wps, ms, alt, .. } => {
-                let mut s = format!(
-                    "route: {:.2} nm, {} legs, {:.1} h under way + {:.0} min waits, {:.0}% fairways, connectors {:.0}/{:.0} m, {} cells expanded, {:.0} ms",
-                    plan.distance_m / 1852.0,
-                    wps.len().saturating_sub(1),
-                    plan.sail_s / 3600.0,
-                    plan.wait_s / 60.0,
-                    if plan.distance_m > 0.0 { plan.fairway_m / plan.distance_m * 100.0 } else { 0.0 },
-                    plan.connect_m.0,
-                    plan.connect_m.1,
-                    plan.expanded,
-                    ms
-                );
-                for l in &plan.locks {
-                    s += &format!("\n  lock {} ({:.5}, {:.5}): ~{:.0} min", l.name, l.lat, l.lon, l.wait_s / 60.0);
-                }
-                for w in &plan.warnings {
-                    s += &format!("\n  warning: {w}");
-                }
-                if let Some(alt) = alt {
-                    s += &format!(
-                        "\n  other route, {} narrow passages: {:.2} nm, {} legs, {:.1} h under way + {:.0} min waits",
-                        if alt.avoids { "avoiding" } else { "through" },
-                        alt.plan.distance_m / 1852.0,
-                        alt.world.len().saturating_sub(1),
-                        alt.plan.sail_s / 3600.0,
-                        alt.plan.wait_s / 60.0
-                    );
-                }
-                Some(s)
-            }
-            RouteState::Failed(e) => Some(format!("route failed: {e}")),
-            _ => None,
-        }
-    }
-
-    /// A route is being planned or a chart loaded (the spinner needs frames).
-    pub fn busy(&self) -> bool {
-        matches!(self.route, RouteState::Busy) || self.loading()
+impl Tools {
+    pub fn set_query(&mut self, q: &str) {
+        self.panel.query = q.to_string();
     }
 
     pub fn open_menu(&mut self, screen: [f64; 2], world: [f64; 2]) {
-        self.menu = Some((Pos2::new(screen[0] as f32, screen[1] as f32), world));
+        self.panel.menu = Some((Pos2::new(screen[0] as f32, screen[1] as f32), world));
     }
 
     pub fn close_menu(&mut self) {
-        self.menu = None;
-    }
-
-    fn request_route(&mut self) {
-        self.job += 1;
-        let (Some(a), Some(b)) = (&self.a, &self.b) else {
-            self.route = RouteState::Idle;
-            return;
-        };
-        let (a, b, job, proj) = (a.world, b.world, self.job, self.proj);
-        // Grid cells are ~10 m at 59°N; measure them where the route starts.
-        let (_, lat) = proj.to_lonlat(a);
-        let cell_m = 40_075_016.686 * lat.to_radians().cos() / (1u64 << proj.zoom) as f64 * (DepthGrid::cell_size() / crate::scene::TILE);
-        let speed = self.speed_kn;
-        let lock_wait_s = self.lock_wait_min * 60.0;
-        let prefs = route::Prefs {
-            min_depth: self.min_depth,
-            shore_cells: (self.shore_m / cell_m) as f32,
-            waterway: if self.use_areas { route::FAIRWAY } else { 0 } | if self.use_tracks { route::TRACK } else { 0 },
-            waterway_factor: 1.0 - self.fairway_pct.clamp(0.0, 90.0) / 100.0,
-            slack: 1.0 + self.smooth_pct.max(0.0) / 100.0,
-            pref_depth: self.pref_depth,
-            // The wait, as the distance the boat would cover meanwhile.
-            lock_cost: (lock_wait_s * speed.max(0.1) * 1852.0 / 3600.0 / cell_m) as f32,
-            // Narrow passages are looked for; the route avoiding them is
-            // planned too where one is used (`route::alternative`).
-            narrow: true,
-            // Metres to world units (a cell is `cell_m` metres).
-            min_width: self.narrow_width_m.max(0.0) * DepthGrid::cell_size() / cell_m,
-        };
-        let grid = self.grid.clone();
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        let work = move || {
-            let t = Instant::now();
-            let plan = |r: &route::Route| make_plan(r, &grid, proj, speed, lock_wait_s);
-            let send = |r: Result<(Plan, Option<Plan>), String>| {
-                let _ = tx.send((job, r, t.elapsed().as_secs_f64() * 1000.0));
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
-            match route::plan(&grid, a, b, prefs) {
-                Ok(r) => {
-                    // The route first; the one avoiding narrow passages,
-                    // which can take far longer to find, when it is there.
-                    send(Ok((plan(&r), None)));
-                    if let Some(alt) = route::alternative(&grid, a, b, prefs, &r) {
-                        send(Ok((plan(&r), Some(plan(&alt)))));
-                    }
-                }
-                Err(e) => send(Err(e)),
-            }
-        };
-        self.route = RouteState::Busy;
-        if self.sync {
-            work();
-            self.poll_route();
-        } else {
-            std::thread::spawn(work);
-        }
-    }
-
-    fn poll_route(&mut self) {
-        while let Ok((job, r, ms)) = self.rx.try_recv() {
-            if job == self.job {
-                let proj = self.proj;
-                let w = |p: &(f64, f64)| proj.to_world(p.1, p.0);
-                self.route = match r {
-                    Ok((plan, alt)) => {
-                        let world: Vec<[f64; 2]> = plan.path.iter().map(w).collect();
-                        let wps = world.clone();
-                        let alt = alt.map(|plan| Alt { world: plan.path.iter().map(w).collect(), plan, avoids: true });
-                        RouteState::Done { plan, world, wps, ms, alt }
-                    }
-                    Err(e) => RouteState::Failed(e),
-                };
-                if std::mem::take(&mut self.show_route_when_done) {
-                    self.tab = Tab::Route;
-                    self.query.clear();
-                }
-            }
-        }
-    }
-
-    /// A name for a clicked point: the nearest place within ~1 km, else
-    /// short coordinates.
-    pub(crate) fn name_for(&self, v: &View, w: [f64; 2]) -> String {
-        let max = (crate::scene::TILE * 0.8) as f32;
-        match self.index.nearest([w[0] as f32, w[1] as f32], max) {
-            Some(p) => format!("near {}", p.name),
-            None => short_pos(v, w),
-        }
-    }
-
-    fn save_bookmarks(&self) {
-        if let Some(p) = &self.bm_path {
-            if let Err(e) = write_bookmarks(p, &self.bookmarks) {
-                eprintln!("could not save bookmarks to {}: {e}", p.display());
-            }
-        }
-    }
-
-    /// Saved places.
-    pub fn saved(&self) -> &[Bookmark] {
-        &self.bookmarks
-    }
-
-    /// Saves the place at `w` under `name` (or the nearest place's name).
-    pub(crate) fn save_place(&mut self, v: &View, name: Option<String>, w: [f64; 2]) {
-        self.add_bookmark(v, name, w);
-        self.renaming = None;
-    }
-
-    /// The saved place at `w`, if any.
-    pub(crate) fn saved_at(&self, v: &View, w: [f64; 2]) -> Option<usize> {
-        let (lat, lon) = v.latlon(w);
-        self.bookmarks.iter().position(|b| (b.lat - lat).abs() < 1e-7 && (b.lon - lon).abs() < 1e-7)
-    }
-
-    /// Places matching `q`, nearest the view's centre first, or the position
-    /// it spells: (name, kind, world point, zoom to show it at).
-    pub(crate) fn find(&self, v: &View, q: &str, limit: usize) -> Vec<(String, &'static str, [f64; 2], f64)> {
-        if q.trim().is_empty() {
-            return Vec::new();
-        }
-        if let Some((lat, lon)) = geo::parse_pos(q) {
-            return vec![(geo::fmt_pos(lat, lon), "Position", v.world(lat, lon), 14.0)];
-        }
-        let near = [v.cam.center[0] as f32, v.cam.center[1] as f32];
-        self.index
-            .search(q, near, limit)
-            .into_iter()
-            .map(|i| {
-                let p = &self.index.places[i];
-                let z = if p.kind == "Sea area" || p.kind == "Place" { 13.0 } else { 14.5 };
-                (p.name.clone(), p.kind, [p.pos[0] as f64, p.pos[1] as f64], z)
-            })
-            .collect()
-    }
-
-    /// Gives saved place `i` a new name.
-    pub(crate) fn rename_place(&mut self, i: usize, name: String) {
-        if let Some(b) = self.bookmarks.get_mut(i) {
-            b.name = name;
-            self.save_bookmarks();
-        }
-    }
-
-    pub fn forget_place(&mut self, i: usize) {
-        if i < self.bookmarks.len() {
-            self.bookmarks.remove(i);
-            self.save_bookmarks();
-        }
-    }
-
-    fn add_bookmark(&mut self, v: &View, name: Option<String>, w: [f64; 2]) {
-        let (lat, lon) = v.latlon(w);
-        let name = name.unwrap_or_else(|| match self.index.nearest([w[0] as f32, w[1] as f32], (crate::scene::TILE * 0.8) as f32) {
-            Some(p) => p.name.clone(),
-            None => format!("Position {}", self.bookmarks.len() + 1),
-        });
-        self.bookmarks.push(Bookmark { name, lat, lon });
-        self.renaming = Some(self.bookmarks.len() - 1);
-        self.save_bookmarks();
+        self.panel.menu = None;
     }
 
     /// Builds the UI for one frame. Returns true if the camera moved.
     pub fn show(&mut self, ctx: &egui::Context, v: &mut View) -> bool {
         self.poll_route();
-        if self.night != Some(*v.night) {
+        if self.panel.night != Some(*v.night) {
             apply_theme(ctx, *v.night);
-            self.night = Some(*v.night);
+            self.panel.night = Some(*v.night);
         }
         let before = (v.cam.center, v.cam.scale);
 
         // "/" or Cmd/Ctrl+F focuses the search box (and shows the panel).
-        if !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(Key::Slash) || (i.modifiers.command && i.key_pressed(Key::F)))
-        {
-            self.focus_search = true;
-            self.panel_open = true;
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Slash) || (i.modifiers.command && i.key_pressed(Key::F))) {
+            self.panel.focus_search = true;
+            self.panel.panel_open = true;
         }
 
         self.paint_overlay(ctx, v);
-        if self.panel_open {
+        if self.panel.panel_open {
             self.panel(ctx, v);
         } else {
             egui::Area::new(egui::Id::new("panel_show")).fixed_pos(Pos2::new(EDGE, EDGE)).show(ctx, |ui| {
                 if float_button(ui, "Show panel (/ to search)", false, icon_panel).clicked() {
-                    self.panel_open = true;
+                    self.panel.panel_open = true;
                 }
             });
         }
         self.toolbar(ctx, v);
         self.map_controls(ctx, v);
 
-        if self.settings_open {
+        if self.panel.settings_open {
             self.settings_card(ctx);
         }
 
         self.menu_ui(ctx, v);
+        // RUSTCPN_DEBUG_WHATS_HERE=LON,LAT opens "What's here?" there (screenshots).
+        static DEBUG_WHAT: std::sync::Once = std::sync::Once::new();
+        DEBUG_WHAT.call_once(|| {
+            if let Some([lon, lat]) = debug().whats_here {
+                let w = v.world(lat, lon);
+                let p = v.project(w);
+                self.identify(v, w, p);
+            }
+        });
+        self.what_ui(ctx, v);
+        self.key_ui(ctx, v);
         self.save_settings(ctx, *v.night);
         before != (v.cam.center, v.cam.scale)
     }
@@ -1017,7 +180,7 @@ impl Tools {
             *slot = None;
         } else {
             *slot = Some(m);
-            self.show_route_when_done = true;
+            self.panel.show_route_when_done = true;
         }
         self.request_route();
     }
@@ -1029,18 +192,18 @@ impl Tools {
             self.panel_w = w.clamp(PANEL_MIN, PANEL_MAX);
         }
         let Some(t) = settings else { return true };
-        self.settings_tab = match t {
+        self.panel.settings_tab = match t {
             "chart" => SetTab::Chart,
             "routing" => SetTab::Routing,
             "display" => SetTab::Display,
             _ => return false,
         };
-        self.settings_open = true;
+        self.panel.settings_open = true;
         true
     }
 
     pub fn set_tab(&mut self, name: &str) -> bool {
-        self.tab = match name {
+        self.panel.tab = match name {
             "route" => Tab::Route,
             "saved" => Tab::Saved,
             _ => return false,
@@ -1068,18 +231,18 @@ impl Tools {
                 ui.horizontal(|ui| {
                     self.search_box(ui, v);
                     if icon_button(ui, Vec2::splat(36.0), "Hide panel", false, icon_chevron_left).clicked() {
-                        self.panel_open = false;
+                        self.panel.panel_open = false;
                     }
                 });
                 ui.add_space(4.0);
                 let labels = ["Route", "Saved"];
                 let tabs = [Tab::Route, Tab::Saved];
-                let searching = !self.query.trim().is_empty();
-                let sel = (!searching).then(|| tabs.iter().position(|t| *t == self.tab).unwrap_or(0));
+                let searching = !self.panel.query.trim().is_empty();
+                let sel = (!searching).then(|| tabs.iter().position(|t| *t == self.panel.tab).unwrap_or(0));
                 if let Some(i) = segmented(ui, "tabs", &labels, &["", ""], sel, true) {
-                    self.tab = tabs[i];
-                    self.show_route_when_done = false;
-                    self.query.clear();
+                    self.panel.tab = tabs[i];
+                    self.panel.show_route_when_done = false;
+                    self.panel.query.clear();
                 }
                 ui.add_space(6.0);
                 let rest = (h - 26.0 - (ui.cursor().top() - top)).max(60.0);
@@ -1088,7 +251,7 @@ impl Tools {
                     if searching {
                         self.results_ui(ui, v);
                     } else {
-                        match self.tab {
+                        match self.panel.tab {
                             Tab::Route => self.route_ui(ui, v),
                             Tab::Saved => self.saved_ui(ui, v),
                         }
@@ -1098,7 +261,7 @@ impl Tools {
 
             // Drag the right edge to resize; double-click it for the default width.
             let r = frame.response.rect;
-            self.panel_right = r.right();
+            self.panel.panel_right = r.right();
             let edge = Rect::from_x_y_ranges(r.right() - 7.0..=r.right(), r.top() + 12.0..=r.bottom() - 12.0);
             let grip = ui.interact(edge, egui::Id::new("panel_resize"), egui::Sense::click_and_drag());
             if grip.hovered() || grip.dragged() {
@@ -1127,8 +290,8 @@ impl Tools {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
                     icon_search(ui.painter(), r, p.weak);
-                    let has = !self.query.is_empty();
-                    let edit = egui::TextEdit::singleline(&mut self.query)
+                    let has = !self.panel.query.is_empty();
+                    let edit = egui::TextEdit::singleline(&mut self.panel.query)
                         .id(id)
                         .frame(false)
                         .margin(egui::Margin::ZERO)
@@ -1137,7 +300,7 @@ impl Tools {
                     let resp = ui.add(edit);
                     if has {
                         if icon_button(ui, Vec2::splat(18.0), "Clear search", false, icon_close).clicked() {
-                            self.query.clear();
+                            self.panel.query.clear();
                         }
                     } else {
                         key_hint(ui, "/");
@@ -1147,62 +310,62 @@ impl Tools {
                 .inner
             })
             .inner;
-        if std::mem::take(&mut self.focus_search) {
+        if std::mem::take(&mut self.panel.focus_search) {
             resp.request_focus();
         }
-        if self.query != self.results_for {
-            self.results_for = self.query.clone();
-            self.coord_hit = geo::parse_pos(&self.query);
+        if self.panel.query != self.panel.results_for {
+            self.panel.results_for = self.panel.query.clone();
+            self.panel.coord_hit = geo::parse_pos(&self.panel.query);
             let near = [v.cam.center[0] as f32, v.cam.center[1] as f32];
-            self.results = if self.coord_hit.is_some() { Vec::new() } else { self.index.search(&self.query, near, 30) };
-            self.sel = 0;
+            self.panel.results = if self.panel.coord_hit.is_some() { Vec::new() } else { self.index.search(&self.panel.query, near, 30) };
+            self.panel.sel = 0;
         }
-        let n = self.results.len() + self.coord_hit.is_some() as usize;
+        let n = self.panel.results.len() + self.panel.coord_hit.is_some() as usize;
         if resp.has_focus() && n > 0 {
             ui.input(|i| {
                 if i.key_pressed(Key::ArrowDown) {
-                    self.sel = (self.sel + 1).min(n - 1);
+                    self.panel.sel = (self.panel.sel + 1).min(n - 1);
                 }
                 if i.key_pressed(Key::ArrowUp) {
-                    self.sel = self.sel.saturating_sub(1);
+                    self.panel.sel = self.panel.sel.saturating_sub(1);
                 }
             });
         }
         let focused = resp.has_focus() || resp.lost_focus();
-        self.search_enter = focused && ui.input(|i| i.key_pressed(Key::Enter));
+        self.panel.search_enter = focused && ui.input(|i| i.key_pressed(Key::Enter));
     }
 
     /// Search results, shown in place of the tab while the search box has text.
     fn results_ui(&mut self, ui: &mut egui::Ui, v: &mut View) {
-        let n = self.results.len() + self.coord_hit.is_some() as usize;
+        let n = self.panel.results.len() + self.panel.coord_hit.is_some() as usize;
         if n == 0 {
             ui.weak("No matches");
             return;
         }
-        let enter = std::mem::take(&mut self.search_enter);
+        let enter = std::mem::take(&mut self.panel.search_enter);
         let mut pick: Option<(Marker, f64)> = None;
         let mut action: Option<(Marker, char)> = None;
         ui.spacing_mut().item_spacing.y = 2.0;
         let mut row = 0usize;
-        if let Some((lat, lon)) = self.coord_hit {
+        if let Some((lat, lon)) = self.panel.coord_hit {
             let m = Marker { name: geo::fmt_pos(lat, lon), world: v.world(lat, lon) };
             let ends = (is_at(&self.a, m.world), is_at(&self.b, m.world));
-            let r = result_row(ui, &m.name, "Position", self.sel == row, &mut action, &m, ends);
-            if r.clicked() || (enter && self.sel == row) {
+            let r = result_row(ui, &m.name, "Position", self.panel.sel == row, &mut action, &m, ends);
+            if r.clicked() || (enter && self.panel.sel == row) {
                 pick = Some((m.clone(), 14.0));
             }
             row += 1;
         }
         let here = v.latlon(v.cam.center);
-        for &i in &self.results {
+        for &i in &self.panel.results {
             let p = &self.index.places[i];
             let w = [p.pos[0] as f64, p.pos[1] as f64];
             let d = geo::distance_nm(here, v.latlon(w));
             let sub = format!("{} · {}", p.kind, fmt_nm(d));
             let m = Marker { name: p.name.clone(), world: w };
             let ends = (is_at(&self.a, w), is_at(&self.b, w));
-            let r = result_row(ui, &p.name, &sub, self.sel == row, &mut action, &m, ends);
-            if r.clicked() || (enter && self.sel == row) {
+            let r = result_row(ui, &p.name, &sub, self.panel.sel == row, &mut action, &m, ends);
+            if r.clicked() || (enter && self.panel.sel == row) {
                 let z = if p.kind == "Sea area" || p.kind == "Place" { 13.0 } else { 14.5 };
                 pick = Some((m, z));
             }
@@ -1210,7 +373,7 @@ impl Tools {
         }
         if let Some((m, z)) = pick {
             v.fly_to(m.world, z);
-            self.highlight = Some(m);
+            self.panel.highlight = Some(m);
             ui.memory_mut(|mem| mem.surrender_focus(egui::Id::new("search")));
         }
         if let Some((m, what)) = action {
@@ -1219,7 +382,7 @@ impl Tools {
                 _ => {
                     let w = m.world;
                     self.add_bookmark(v, Some(m.name), w);
-                    self.renaming = None;
+                    self.panel.renaming = None;
                 }
             }
         }
@@ -1247,24 +410,29 @@ impl Tools {
         let mut changed = false;
         let mut set: Option<(Marker, char)> = None;
         let mut copy = None;
+        let mut home = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, bm) in self.bookmarks.iter_mut().enumerate() {
             let w = crate::lonlat_to_world(v.scene, bm.lon, bm.lat);
             ui.horizontal(|ui| {
                 ui.set_min_height(48.0);
                 let (sr, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-                star(ui.painter(), sr.center(), 7.5, BM_COL, Stroke::new(1.0_f32, Color32::from_black_alpha(160)));
+                if bm.home {
+                    house(ui.painter(), sr.center(), 7.5, BM_COL, Stroke::new(1.0_f32, Color32::from_black_alpha(160)));
+                } else {
+                    star(ui.painter(), sr.center(), 7.5, BM_COL, Stroke::new(1.0_f32, Color32::from_black_alpha(160)));
+                }
                 let text_w = ui.available_width() - 3.0 * 28.0 - 3.0 * ui.spacing().item_spacing.x;
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    if self.renaming == Some(i) {
+                    if self.panel.renaming == Some(i) {
                         let r = ui.add(egui::TextEdit::singleline(&mut bm.name).desired_width(text_w));
                         if !r.has_focus() && !r.lost_focus() && !r.changed() {
                             r.request_focus();
                         }
                         if r.lost_focus() {
-                            self.renaming = None;
+                            self.panel.renaming = None;
                             changed = true;
                         }
                     } else {
@@ -1272,7 +440,7 @@ impl Tools {
                             .add(egui::Label::new(RichText::new(&bm.name).strong()).sense(egui::Sense::click()).truncate())
                             .on_hover_text("Click to go there, double-click to rename");
                         if r.double_clicked() {
-                            self.renaming = Some(i);
+                            self.panel.renaming = Some(i);
                         } else if r.clicked() {
                             v.fly_to(w, 13.0);
                         }
@@ -1294,10 +462,13 @@ impl Tools {
                 egui::popup_below_widget(ui, pid, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                     ui.set_min_width(140.0);
                     if ui.button("Rename").clicked() {
-                        self.renaming = Some(i);
+                        self.panel.renaming = Some(i);
                     }
                     if ui.button("Copy position").clicked() {
                         copy = Some(geo::fmt_pos(bm.lat, bm.lon));
+                    }
+                    if ui.button(if bm.home { "Remove home port" } else { "Set as home port" }).clicked() {
+                        home = Some((!bm.home).then_some(i));
                     }
                     if ui.button(RichText::new("Delete").color(B_COL)).clicked() {
                         remove = Some(i);
@@ -1316,8 +487,11 @@ impl Tools {
         }
         if let Some(i) = remove {
             self.bookmarks.remove(i);
-            self.renaming = None;
+            self.panel.renaming = None;
             changed = true;
+        }
+        if let Some(h) = home {
+            self.set_home(h);
         }
         if changed {
             self.save_bookmarks();
@@ -1425,9 +599,9 @@ impl Tools {
         let (letter, col) = if i == 0 { ("A", A_COL) } else { ("B", B_COL) };
         let id = egui::Id::new(("ab_field", i));
         let p = pal(ui);
-        if !ui.memory(|m| m.has_focus(id)) && self.ab_edit != Some(i) {
+        if !ui.memory(|m| m.has_focus(id)) && self.panel.ab_edit != Some(i) {
             let slot = if i == 0 { &self.a } else { &self.b };
-            self.ab_text[i] = slot.as_ref().map(|m| m.name.clone()).unwrap_or_default();
+            self.panel.ab_text[i] = slot.as_ref().map(|m| m.name.clone()).unwrap_or_default();
         }
         let set = if i == 0 { self.a.is_some() } else { self.b.is_some() };
         let mut clear = false;
@@ -1438,7 +612,7 @@ impl Tools {
                 ui.horizontal(|ui| {
                     dot(ui, letter, col);
                     let hint = if i == 0 { "Start: a place, or right-click the chart" } else { "Destination" };
-                    let edit = egui::TextEdit::singleline(&mut self.ab_text[i])
+                    let edit = egui::TextEdit::singleline(&mut self.panel.ab_text[i])
                         .id(id)
                         .frame(false)
                         .margin(egui::Margin::ZERO)
@@ -1459,84 +633,80 @@ impl Tools {
         }
         if clear {
             *(if i == 0 { &mut self.a } else { &mut self.b }) = None;
-            self.ab_text[i].clear();
+            self.panel.ab_text[i].clear();
             *replan = true;
             return;
         }
 
         // Typing: look up places for the dropdown.
         if resp.has_focus() {
-            self.ab_edit = Some(i);
-            if self.ab_for != self.ab_text[i] {
-                self.ab_for = self.ab_text[i].clone();
-                self.ab_coord = geo::parse_pos(&self.ab_for);
+            self.panel.ab_edit = Some(i);
+            if self.panel.ab_for != self.panel.ab_text[i] {
+                self.panel.ab_for = self.panel.ab_text[i].clone();
+                self.panel.ab_coord = geo::parse_pos(&self.panel.ab_for);
                 let near = [v.cam.center[0] as f32, v.cam.center[1] as f32];
-                self.ab_results = if self.ab_coord.is_some() { Vec::new() } else { self.index.search(&self.ab_for, near, 8) };
-                self.ab_sel = 0;
+                self.panel.ab_results =
+                    if self.panel.ab_coord.is_some() { Vec::new() } else { self.index.search(&self.panel.ab_for, near, 8) };
+                self.panel.ab_sel = 0;
             }
         }
-        if self.ab_edit != Some(i) {
+        if self.panel.ab_edit != Some(i) {
             return;
         }
         let typed = {
             let slot = if i == 0 { &self.a } else { &self.b };
-            let t = self.ab_text[i].trim();
+            let t = self.panel.ab_text[i].trim();
             !t.is_empty() && slot.as_ref().is_none_or(|m| m.name != t)
         };
-        let n = self.ab_results.len() + self.ab_coord.is_some() as usize;
+        let n = self.panel.ab_results.len() + self.panel.ab_coord.is_some() as usize;
         if resp.has_focus() && n > 0 {
             ui.input(|inp| {
                 if inp.key_pressed(Key::ArrowDown) {
-                    self.ab_sel = (self.ab_sel + 1).min(n - 1);
+                    self.panel.ab_sel = (self.panel.ab_sel + 1).min(n - 1);
                 }
                 if inp.key_pressed(Key::ArrowUp) {
-                    self.ab_sel = self.ab_sel.saturating_sub(1);
+                    self.panel.ab_sel = self.panel.ab_sel.saturating_sub(1);
                 }
             });
         }
         let enter = resp.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter));
         let mut pick: Option<Marker> = None;
         if typed && n > 0 {
-            egui::Frame::default()
-                .fill(p.thumb)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(8)
-                .inner_margin(4)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let mut row = 0;
-                    let mut cands: Vec<(Marker, String)> = Vec::new();
-                    if let Some((lat, lon)) = self.ab_coord {
-                        cands.push((Marker { name: geo::fmt_pos(lat, lon), world: v.world(lat, lon) }, "Position".into()));
+            egui::Frame::default().fill(p.thumb).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(8).inner_margin(4).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut row = 0;
+                let mut cands: Vec<(Marker, String)> = Vec::new();
+                if let Some((lat, lon)) = self.panel.ab_coord {
+                    cands.push((Marker { name: geo::fmt_pos(lat, lon), world: v.world(lat, lon) }, "Position".into()));
+                }
+                for &k in &self.panel.ab_results {
+                    let pl = &self.index.places[k];
+                    cands.push((Marker { name: pl.name.clone(), world: [pl.pos[0] as f64, pl.pos[1] as f64] }, pl.kind.to_string()));
+                }
+                for (m, kind) in cands {
+                    let on = row == self.panel.ab_sel;
+                    let (r, rr) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+                    if on || rr.hovered() {
+                        ui.painter().rect_filled(r, 6.0, if on { ui.visuals().selection.bg_fill } else { p.track });
                     }
-                    for &k in &self.ab_results {
-                        let pl = &self.index.places[k];
-                        cands.push((Marker { name: pl.name.clone(), world: [pl.pos[0] as f64, pl.pos[1] as f64] }, pl.kind.to_string()));
+                    let tc = if on { ui.visuals().selection.stroke.color } else { p.strong };
+                    let clip = ui.painter().with_clip_rect(r.shrink(2.0));
+                    clip.text(r.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &m.name, FontId::proportional(13.0), tc);
+                    clip.text(r.right_center() - Vec2::new(8.0, 0.0), Align2::RIGHT_CENTER, &kind, FontId::proportional(11.0), p.weak);
+                    if rr.clicked() || (enter && on) {
+                        pick = Some(m);
                     }
-                    for (m, kind) in cands {
-                        let on = row == self.ab_sel;
-                        let (r, rr) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
-                        if on || rr.hovered() {
-                            ui.painter().rect_filled(r, 6.0, if on { ui.visuals().selection.bg_fill } else { p.track });
-                        }
-                        let tc = if on { ui.visuals().selection.stroke.color } else { p.strong };
-                        let clip = ui.painter().with_clip_rect(r.shrink(2.0));
-                        clip.text(r.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &m.name, FontId::proportional(13.0), tc);
-                        clip.text(r.right_center() - Vec2::new(8.0, 0.0), Align2::RIGHT_CENTER, &kind, FontId::proportional(11.0), p.weak);
-                        if rr.clicked() || (enter && on) {
-                            pick = Some(m);
-                        }
-                        row += 1;
-                    }
-                });
+                    row += 1;
+                }
+            });
         } else if typed && n == 0 {
             ui.label(RichText::new("No matching places").small().color(p.weak));
         }
         if let Some(m) = pick {
-            self.ab_text[i] = m.name.clone();
+            self.panel.ab_text[i] = m.name.clone();
             *(if i == 0 { &mut self.a } else { &mut self.b }) = Some(m);
-            self.ab_edit = None;
+            self.panel.ab_edit = None;
             ui.memory_mut(|mem| mem.surrender_focus(id));
             *replan = true;
             return;
@@ -1544,8 +714,8 @@ impl Tools {
         // Done editing once focus is gone and no click is under way
         // (a click on the dropdown lands after the field loses focus).
         if !resp.has_focus() && !ui.input(|inp| inp.pointer.any_down() || inp.pointer.any_released()) {
-            self.ab_edit = None;
-            if self.ab_text[i].trim().is_empty() {
+            self.panel.ab_edit = None;
+            if self.panel.ab_text[i].trim().is_empty() {
                 let slot = if i == 0 { &mut self.a } else { &mut self.b };
                 if slot.take().is_some() {
                     *replan = true;
@@ -1684,22 +854,23 @@ impl Tools {
                 card.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    let nm = plan.distance_m / 1852.0;
-                    let total_h = (plan.sail_s + plan.wait_s) / 3600.0;
+                    let nm = plan.distance_m / M_PER_NM;
+                    let total_s = plan.sail_s + plan.wait_s;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         ui.label(RichText::new(fmt_nm(nm)).size(22.0).strong().color(p.strong));
-                        ui.label(RichText::new(fmt_duration(total_h)).size(15.0).color(p.text));
+                        ui.label(RichText::new(fmt_duration(total_s)).size(15.0).color(p.text));
                     });
                     let waits = if plan.wait_s > 0.0 {
-                        format!(" · {} under way + {} waiting", fmt_duration(plan.sail_s / 3600.0), fmt_duration(plan.wait_s / 3600.0))
+                        format!(" · {} under way + {} waiting", fmt_duration(plan.sail_s), fmt_duration(plan.wait_s))
                     } else {
                         String::new()
                     };
                     let fair = if plan.distance_m > 0.0 { plan.fairway_m / plan.distance_m * 100.0 } else { 0.0 };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("{} legs · {:.0}% on fairways · at {:.1} kn{waits}", legs.len(), fair, self.speed_kn)).color(p.weak),
+                            RichText::new(format!("{} legs · {:.0}% on fairways · at {:.1} kn{waits}", legs.len(), fair, self.speed_kn))
+                                .color(p.weak),
                         )
                         .wrap(),
                     )
@@ -1709,7 +880,11 @@ impl Tools {
                             .horizontal(|ui| {
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
                                 icon_lock(ui.painter(), r, p.text);
-                                ui.add(egui::Label::new(format!("{}: lock, about {:.0} min", l.name, l.wait_s / 60.0)).sense(egui::Sense::click()).truncate())
+                                ui.add(
+                                    egui::Label::new(format!("{}: lock, about {:.0} min", l.name, l.wait_s / 60.0))
+                                        .sense(egui::Sense::click())
+                                        .truncate(),
+                                )
                             })
                             .inner;
                         if r.on_hover_text("Show on chart").clicked() {
@@ -1723,20 +898,26 @@ impl Tools {
                     // The other route (drawn thin on the chart).
                     if let Some(alt) = alt {
                         let what = if alt.avoids { "Avoiding narrow passages" } else { "Through narrow passages" };
-                        let (nm, h) = (alt.plan.distance_m / 1852.0, (alt.plan.sail_s + alt.plan.wait_s) / 3600.0);
+                        let (nm, secs) = (alt.plan.distance_m / M_PER_NM, alt.plan.sail_s + alt.plan.wait_s);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("{what}: {} · {}", fmt_nm(nm), fmt_duration(h))).color(p.text));
+                            ui.label(RichText::new(format!("{what}: {} · {}", fmt_nm(nm), fmt_duration(secs))).color(p.text));
                             if ui.button("Use this route").on_hover_text("The thin line on the chart").clicked() {
                                 swap = true;
                             }
                         });
                     }
                     ui.horizontal(|ui| {
-                        let fit = egui::Button::new(RichText::new("Fit route").color(Color32::WHITE).strong()).fill(ROUTE).min_size(Vec2::new(0.0, 30.0));
+                        let fit = egui::Button::new(RichText::new("Fit route").color(Color32::WHITE).strong())
+                            .fill(ROUTE)
+                            .min_size(Vec2::new(0.0, 30.0));
                         if ui.add(fit).clicked() {
                             fit_route = Some((None, Some(world.clone())));
                         }
-                        if ui.add(egui::Button::new("Clear").min_size(Vec2::new(0.0, 30.0))).on_hover_text("Clear start and destination").clicked() {
+                        if ui
+                            .add(egui::Button::new("Clear").min_size(Vec2::new(0.0, 30.0)))
+                            .on_hover_text("Clear start and destination")
+                            .clicked()
+                        {
                             clear = true;
                         }
                     });
@@ -1746,14 +927,17 @@ impl Tools {
                     let title = RichText::new(format!("LEGS ({})", legs.len())).size(11.0).strong().color(p.weak);
                     egui::CollapsingHeader::new(title).id_salt("legs").default_open(false).show_unindented(ui, |ui| {
                         let col_w = (ui.available_width() - 2.0 * 16.0) / 3.0;
-                        egui::Grid::new("legs_grid").striped(true).num_columns(3).min_col_width(col_w).spacing([16.0, 6.0]).show(ui, |ui| {
-                            for (i, (brg, d)) in legs.iter().enumerate() {
-                                ui.label(RichText::new(format!("{}", i + 1)).color(p.weak));
-                                ui.label(format!("{:03.0}°T", brg));
-                                ui.label(fmt_nm(*d));
-                                ui.end_row();
-                            }
-                        });
+                        egui::Grid::new("legs_grid").striped(true).num_columns(3).min_col_width(col_w).spacing([16.0, 6.0]).show(
+                            ui,
+                            |ui| {
+                                for (i, (brg, d)) in legs.iter().enumerate() {
+                                    ui.label(RichText::new(format!("{}", i + 1)).color(p.weak));
+                                    ui.label(format!("{:03.0}°T", brg));
+                                    ui.label(fmt_nm(*d));
+                                    ui.end_row();
+                                }
+                            },
+                        );
                     });
                 }
             }
@@ -1763,13 +947,11 @@ impl Tools {
             Some((None, Some(pts))) => fit(v, &pts),
             _ => {}
         }
-        if swap {
-            if let RouteState::Done { plan, world, wps, alt: Some(alt), .. } = &mut self.route {
-                std::mem::swap(plan, &mut alt.plan);
-                std::mem::swap(world, &mut alt.world);
-                *wps = world.clone();
-                alt.avoids = !alt.avoids;
-            }
+        if swap && let RouteState::Done { plan, world, wps, alt: Some(alt), .. } = &mut self.route {
+            std::mem::swap(plan, &mut alt.plan);
+            std::mem::swap(world, &mut alt.world);
+            *wps = world.clone();
+            alt.avoids = !alt.avoids;
         }
         if clear {
             self.a = None;
@@ -1804,8 +986,8 @@ impl Tools {
                     *v.night = !night;
                     ui.ctx().request_repaint();
                 }
-                if float_button(ui, "Settings", self.settings_open, icon_gear).clicked() {
-                    self.settings_open = !self.settings_open;
+                if float_button(ui, "Settings", self.panel.settings_open, icon_gear).clicked() {
+                    self.panel.settings_open = !self.panel.settings_open;
                 }
             });
         });
@@ -1819,7 +1001,6 @@ impl Tools {
             let p = pal(ui);
             ui.painter().add(ui.visuals().popup_shadow.as_shape(r, 8));
             ui.painter().rect_filled(r, 8.0, p.thumb);
-            let mid = [v.vp[0] / 2.0, v.vp[1] / 2.0];
             for (k, tip, f) in [(0.0, "Zoom in (+)", 2.0), (36.0, "Zoom out (−)", 0.5)] {
                 let br = Rect::from_min_size(r.min + Vec2::new(0.0, k), Vec2::splat(36.0));
                 let resp = ui.interact(br, ui.id().with(("zoom", k as i32)), egui::Sense::click());
@@ -1833,42 +1014,105 @@ impl Tools {
                     ui.painter().line_segment([c - Vec2::new(0.0, 6.0), c + Vec2::new(0.0, 6.0)], s);
                 }
                 if resp.on_hover_text(tip).clicked() {
-                    v.cam.zoom_at(f, mid, v.vp);
+                    self.zoom_now += f64::log2(f);
                 }
             }
             ui.painter().hline(r.x_range().shrink(6.0), r.center().y, Stroke::new(1.0_f32, p.border.gamma_multiply(0.5)));
         });
-
-        let left = if self.panel_open { self.panel_right + EDGE } else { EDGE };
-        egui::Area::new(egui::Id::new("status"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(left, -EDGE))
-            .interactable(false)
-            .show(ctx, |ui| {
-                let p = pal(ui);
-                egui::Frame::default()
-                    .fill(p.thumb.gamma_multiply(0.92))
-                    .corner_radius(6)
-                    .shadow(ui.visuals().popup_shadow)
-                    .inner_margin(egui::Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let small = |s: String| RichText::new(s).size(12.0).color(p.text);
-                            if let Some((px, text)) = scale_bar(v) {
-                                let (r, _) = ui.allocate_exact_size(Vec2::new(px, 10.0), egui::Sense::hover());
-                                let s = Stroke::new(1.5_f32, p.text);
-                                ui.painter().line(vec![r.left_top(), r.left_bottom(), r.right_bottom(), r.right_top()], s);
-                                ui.label(small(text));
-                                ui.label(RichText::new("|").size(12.0).color(p.border));
-                            }
-                            // The view centre, not the pointer: following the
-                            // pointer would need a redraw on every mouse move.
-                            ui.label(small(format!("Centre {}", v.pos_text(v.cam.center))));
-                            ui.label(RichText::new("|").size(12.0).color(p.border));
-                            ui.label(small(format!("z {:.1}", v.cam.zoom())));
-                        });
+        // The compass above them: where north is, and the mode in its ring.
+        // A click turns to north up, or at north picks course up and centres
+        // on the fix.
+        use crate::orient::{Compass, Mode, Ring};
+        let orient = self.orient;
+        let (rot, ship) = (v.rotation(), v.ship);
+        let driving = orient == Mode::Course && v.following;
+        let ring = crate::orient::ring(orient, driving);
+        let now = ctx.input(|i| i.time);
+        let compass_y = -EDGE - 72.0 - 8.0;
+        let night = *v.night;
+        egui::Area::new(egui::Id::new("compass")).anchor(Align2::RIGHT_BOTTOM, Vec2::new(-EDGE, compass_y)).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
+            let p = pal(ui);
+            ui.painter().add(ui.visuals().popup_shadow.as_shape(r, 8));
+            let fill = if resp.hovered() { p.field } else { p.thumb };
+            ui.painter().rect_filled(r, 8.0, fill);
+            let lit = if night { Color32::from_rgb(255, 212, 0) } else { Color32::from_rgb(214, 160, 0) };
+            compass(ui.painter(), r.center(), 12.0, rot, p.text, p.text.gamma_multiply(0.6), lit, ring, fill);
+            let tap = crate::orient::compass(orient, driving, rot);
+            let tip = match (tap, ring) {
+                (Compass::Course, _) => "North up · click for course up (turns once the ship is mid-screen)",
+                (_, Ring::Solid) => "Course up (with the ship mid-screen) · click for north up",
+                (_, Ring::Dashed) => "Course up on hold (ship not mid-screen, or turned by hand) · click for north up",
+                (_, Ring::Outline) => "Turned by hand · click for north up",
+            };
+            if resp.on_hover_text(tip).clicked() {
+                let label = match tap {
+                    Compass::North => {
+                        self.north_now = true;
+                        Mode::North
+                    }
+                    Compass::Course => {
+                        self.follow_now = true;
+                        Mode::Course
+                    }
+                };
+                self.orient = label;
+                let text = if label == Mode::Course && ship.is_none() { "No GPS position" } else { compass_label(label, false) };
+                self.compass_hint = Some((text, now));
+            }
+        });
+        // The label beside it, fading out.
+        if let Some((text, t0)) = self.compass_hint {
+            let age = now - t0;
+            if age > HINT_S {
+                self.compass_hint = None;
+            } else {
+                ctx.request_repaint();
+                let fade = ((HINT_S - age) / 0.3).min(1.0) as f32;
+                egui::Area::new(egui::Id::new("compass_hint"))
+                    .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-EDGE - 36.0 - 8.0, compass_y - 5.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        ui.multiply_opacity(fade);
+                        let p = pal(ui);
+                        egui::Frame::default()
+                            .fill(p.thumb)
+                            .corner_radius(13)
+                            .shadow(ui.visuals().popup_shadow)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(p.text).strong()).extend()));
                     });
-            });
+            }
+        }
+
+        let left = if self.panel.panel_open { self.panel.panel_right + EDGE } else { EDGE };
+        egui::Area::new(egui::Id::new("status")).anchor(Align2::LEFT_BOTTOM, Vec2::new(left, -EDGE)).interactable(false).show(ctx, |ui| {
+            let p = pal(ui);
+            egui::Frame::default()
+                .fill(p.thumb.gamma_multiply(0.92))
+                .corner_radius(6)
+                .shadow(ui.visuals().popup_shadow)
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let small = |s: String| RichText::new(s).size(12.0).color(p.text);
+                        if let Some((px, text)) = scale_bar(v) {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(px, 10.0), egui::Sense::hover());
+                            let s = Stroke::new(1.5_f32, p.text);
+                            ui.painter().line(vec![r.left_top(), r.left_bottom(), r.right_bottom(), r.right_top()], s);
+                            ui.label(small(text));
+                            ui.label(RichText::new("|").size(12.0).color(p.border));
+                        }
+                        // The view centre, not the pointer: following the
+                        // pointer would need a redraw on every mouse move.
+                        ui.label(small(format!("Centre {}", v.pos_text(v.cam.center))));
+                        ui.label(RichText::new("|").size(12.0).color(p.border));
+                        ui.label(small(format!("z {:.1}", v.cam.zoom())));
+                    });
+                });
+        });
     }
 
     /// Settings: a card under the gear, styled like the panel, as tall as
@@ -1886,21 +1130,21 @@ impl Tools {
                     ui.label(RichText::new("Settings").size(16.0).strong().color(pal(ui).strong));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, Vec2::splat(28.0), "Close", false, icon_close).clicked() {
-                            self.settings_open = false;
+                            self.panel.settings_open = false;
                         }
                     });
                 });
                 ui.add_space(4.0);
                 let tabs = [SetTab::Routing, SetTab::Chart, SetTab::Display];
-                let sel = tabs.iter().position(|t| *t == self.settings_tab);
+                let sel = tabs.iter().position(|t| *t == self.panel.settings_tab);
                 if let Some(i) = segmented(ui, "settings_tabs", &["Routing", "Chart", "Display"], &["", "", ""], sel, true) {
-                    self.settings_tab = tabs[i];
+                    self.panel.settings_tab = tabs[i];
                 }
                 ui.add_space(6.0);
                 let rest = (h - 26.0 - (ui.cursor().top() - start)).max(60.0);
                 egui::ScrollArea::vertical().id_salt("settings_scroll").max_height(rest).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    match self.settings_tab {
+                    match self.panel.settings_tab {
                         SetTab::Chart => self.chart_ui(ui),
                         SetTab::Routing => self.routing_ui(ui),
                         SetTab::Display => self.display_ui(ui),
@@ -1916,9 +1160,10 @@ impl Tools {
         let changed = |r: egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
         ui.columns(2, |cols| {
             replan |= value_box(&mut cols[0], "Min depth", |ui| {
-                changed(ui.add(egui::DragValue::new(&mut self.min_depth).range(0.0..=30.0).speed(0.1).suffix(" m")).on_hover_text(
-                    "Uses depth areas whose shallowest depth is at least this.\nSwedish charts step 0 / 3 / 6 / 10 m.",
-                ))
+                changed(
+                    ui.add(egui::DragValue::new(&mut self.min_depth).range(0.0..=30.0).speed(0.1).suffix(" m"))
+                        .on_hover_text("Uses depth areas whose shallowest depth is at least this.\nSwedish charts step 0 / 3 / 6 / 10 m."),
+                )
             });
             // Speed sets the time, and how much a lock's wait weighs.
             replan |= value_box(&mut cols[1], "Speed", |ui| {
@@ -1968,166 +1213,184 @@ impl Tools {
     }
 
     fn menu_ui(&mut self, ctx: &egui::Context, v: &mut View) {
-        let Some((pos, w)) = self.menu else { return };
+        let Some((pos, w)) = self.panel.menu else { return };
         let mut close = false;
-        egui::Area::new(egui::Id::new("chart_menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos + Vec2::new(4.0, 4.0))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(200.0);
-                    let text = v.pos_text(w);
-                    ui.label(RichText::new(&text).monospace().small());
-                    ui.separator();
-                    let short = self.name_for(v, w);
-                    if ui.button(RichText::new("Route from here (A)").color(A_COL)).clicked() {
-                        self.a = Some(Marker { name: short.clone(), world: w });
-                        self.request_route();
-                        close = true;
-                    }
-                    if ui.button(RichText::new("Route to here (B)").color(B_COL)).clicked() {
-                        self.b = Some(Marker { name: short.clone(), world: w });
-                        self.request_route();
-                        close = true;
-                    }
-                    if ui.button("⭐ Save position").clicked() {
-                        self.add_bookmark(v, None, w);
-                        close = true;
-                    }
-                    if ui.button("Copy position").clicked() {
-                        ctx.copy_text(text);
-                        close = true;
-                    }
-                });
+        egui::Area::new(egui::Id::new("chart_menu")).order(egui::Order::Foreground).fixed_pos(pos + Vec2::new(4.0, 4.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(200.0);
+                let text = v.pos_text(w);
+                ui.label(RichText::new(&text).monospace().small());
+                ui.separator();
+                if ui.button("What's here?").clicked() {
+                    self.identify(v, w, pos);
+                    close = true;
+                }
+                if ui.button("Chart key").clicked() {
+                    self.panel.key_open = true;
+                    close = true;
+                }
+                ui.separator();
+                let short = self.name_for(v, w);
+                if ui.button(RichText::new("Route from here (A)").color(A_COL)).clicked() {
+                    self.a = Some(Marker { name: short.clone(), world: w });
+                    self.request_route();
+                    close = true;
+                }
+                if ui.button(RichText::new("Route to here (B)").color(B_COL)).clicked() {
+                    self.b = Some(Marker { name: short.clone(), world: w });
+                    self.request_route();
+                    close = true;
+                }
+                if ui.button("⭐ Save position").clicked() {
+                    self.add_bookmark(v, None, w);
+                    close = true;
+                }
+                if ui.button("Copy position").clicked() {
+                    ctx.copy_text(text);
+                    close = true;
+                }
             });
+        });
         // A left press on the chart closes it too (handled by the caller).
         if close {
-            self.menu = None;
+            self.panel.menu = None;
         }
     }
 
-    fn paint_grid(&self, painter: &egui::Painter, v: &View) {
-        let cs = DepthGrid::cell_size();
-        let px = (cs * v.cam.scale) as f32;
-        if px < 2.0 {
+    /// Opens "What's here?" for world point `w` (screen point `at`): the
+    /// objects within a few pixels, and the areas it lies in.
+    fn identify(&mut self, v: &mut View, w: [f64; 2], at: Pos2) {
+        let hits = v.scene.source.features_at(w, 12.0 / v.cam.scale);
+        let items = crate::identify::describe_hits(&hits, Some(v.symbols));
+        self.panel.what = Some((w, at, items));
+    }
+
+    fn what_ui(&mut self, ctx: &egui::Context, v: &mut View) {
+        let Some((w, at, items)) = &self.panel.what else { return };
+        let (w, at) = (*w, *at);
+        let mut open = true;
+        let night = *v.night;
+        let mut want_key = false;
+        egui::Window::new("What's here?")
+            .id(egui::Id::new("whats_here"))
+            .open(&mut open)
+            .default_pos(at + Vec2::new(16.0, 0.0))
+            .default_width(300.0)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                ui.label(RichText::new(v.pos_text(w)).monospace().small().color(p.weak));
+                ui.add_space(4.0);
+                if items.is_empty() {
+                    ui.label("Nothing charted here.");
+                }
+                let indent = items.iter().any(|i| i.icon.is_some());
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    let width = ui.available_width();
+                    for (k, info) in items.iter().enumerate() {
+                        if k > 0 {
+                            ui.separator();
+                        }
+                        let h = crate::identify::info_height(ctx, width, info, 14.0, indent);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+                        crate::identify::paint_info(
+                            ctx,
+                            ui.painter(),
+                            v.symbols,
+                            r.min,
+                            width,
+                            info,
+                            (p.text, p.weak),
+                            night,
+                            14.0,
+                            indent,
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                want_key = ui.small_button("Chart key").clicked();
+            });
+        if want_key {
+            self.panel.key_open = true;
+        }
+        if !open {
+            self.panel.what = None;
+        }
+    }
+
+    /// The chart key: the kinds of object in view, with the chart's own
+    /// symbol for each.
+    fn key_ui(&mut self, ctx: &egui::Context, v: &mut View) {
+        if !self.panel.key_open {
             return;
         }
-        let need = route::depth_code(self.min_depth).max(1);
-        let a = v.cam.screen_to_world([0.0, 0.0], v.vp);
-        let b = v.cam.screen_to_world(v.vp, v.vp);
-        let (c0, c1) = (DepthGrid::to_cell(a), DepthGrid::to_cell(b));
-        let blocked = Color32::from_rgba_unmultiplied(255, 0, 0, 70);
-        let way = Color32::from_rgba_unmultiplied(0, 160, 0, 60);
-        let lock = Color32::from_rgba_unmultiplied(0, 90, 255, 90);
-        let narrow = Color32::from_rgba_unmultiplied(255, 200, 0, 110);
-        for y in c0.1..=c1.1 {
-            for x in c0.0..=c1.0 {
-                let c = self.grid.at(x, y);
-                let col = if self.grid.is_lock(x, y) {
-                    lock
-                } else if c & route::DEPTH < need && self.grid.candidate(x, y) {
-                    narrow
-                } else if c & route::DEPTH < need {
-                    blocked
-                } else if c & route::WATERWAY != 0 {
-                    way
-                } else {
-                    continue;
-                };
-                let p = v.project([x as f64 * cs, y as f64 * cs]);
-                painter.rect_filled(egui::Rect::from_min_size(p, Vec2::splat(px)), 0.0, col);
-            }
-        }
-    }
-
-    pub(crate) fn paint_overlay(&self, ctx: &egui::Context, v: &View) {
-        let painter = ctx.layer_painter(egui::LayerId::background());
-        let halo = if *v.night { Color32::from_black_alpha(200) } else { Color32::from_white_alpha(220) };
-        let text_col = if *v.night { Color32::from_gray(220) } else { Color32::from_gray(20) };
-        let font = FontId::proportional(12.0);
-        let label = |p: Pos2, s: &str, col: Color32| {
-            let off = p + Vec2::new(9.0, 0.0);
-            for d in [Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, -1.0), Vec2::new(0.0, 1.0)] {
-                painter.text(off + d, Align2::LEFT_CENTER, s, font.clone(), halo);
-            }
-            painter.text(off, Align2::LEFT_CENTER, s, font.clone(), col);
+        let rect = v.cam.view_rect(v.vp, 0.0);
+        let now = ctx.input(|i| i.time);
+        // Listed again once the view has settled somewhere else.
+        let stale = match &self.panel.key {
+            Some((r, t, _)) => *r != rect && now - *t > 0.4,
+            None => true,
         };
-
-        if self.debug_grid {
-            self.paint_grid(&painter, v);
+        if stale {
+            let entries = v.scene.source.features_in(rect, 48).map(|f| crate::identify::key_entries(&f, v.symbols));
+            self.panel.key = Some((rect, now, entries));
+        } else if self.panel.key.as_ref().is_some_and(|k| k.0 != rect) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(450));
         }
-
-        // The other route on offer, thin, under the route itself.
-        if let RouteState::Done { alt: Some(alt), .. } = &self.route {
-            let pts: Vec<Pos2> = alt.world.iter().map(|&p| v.project(p)).collect();
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.0_f32, halo)));
-                painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, self.route_col.gamma_multiply(0.75))));
-            }
-        }
-        // Route line.
-        if let RouteState::Done { plan, world, .. } = &self.route {
-            let pts: Vec<Pos2> = world.iter().map(|&p| v.project(p)).collect();
-            if pts.len() >= 2 {
-                // Connector legs from A / B to the graph are dashed.
-                let sa = plan.connect_m.0 > 1.0 && pts.len() > 2;
-                let sb = plan.connect_m.1 > 1.0 && pts.len() > 2;
-                let dash = |a: Pos2, b: Pos2| {
-                    painter.extend(egui::Shape::dashed_line(&[a, b], Stroke::new(2.0_f32, self.route_col), 6.0, 5.0));
-                };
-                if sa {
-                    dash(pts[0], pts[1]);
+        let night = *v.night;
+        let mut open = true;
+        egui::Window::new("Chart key")
+            .id(egui::Id::new("chart_key"))
+            .open(&mut open)
+            .default_pos(Pos2::new(v.vp[0] as f32 - 300.0, 80.0))
+            .default_width(260.0)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                ui.label(
+                    RichText::new("What the symbols in view mean. Right-click an object and pick What's here? for its details.")
+                        .small()
+                        .color(p.weak),
+                );
+                ui.add_space(4.0);
+                match self.panel.key.as_ref().and_then(|k| k.2.as_ref()) {
+                    None => {
+                        ui.label("Zoom in to list the symbols in view.");
+                    }
+                    Some(e) if e.is_empty() => {
+                        ui.label("No charted objects in view.");
+                    }
+                    Some(entries) => {
+                        egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                            for e in entries {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                                let icon = Rect::from_min_size(r.min, Vec2::splat(28.0));
+                                if let Some(n) = &e.icon {
+                                    v.symbols.paint(ctx, ui.painter(), icon, n, night);
+                                }
+                                ui.painter().text(
+                                    Pos2::new(r.min.x + 36.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &e.title,
+                                    FontId::proportional(14.0),
+                                    p.text,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(r.max.x - 4.0, r.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    e.count.to_string(),
+                                    FontId::proportional(12.0),
+                                    p.weak,
+                                );
+                            }
+                        });
+                    }
                 }
-                if sb {
-                    dash(pts[pts.len() - 2], pts[pts.len() - 1]);
-                }
-                let main = pts[sa as usize..pts.len() - sb as usize].to_vec();
-                painter.add(egui::Shape::line(main.clone(), Stroke::new(6.0_f32, halo)));
-                painter.add(egui::Shape::line(main, Stroke::new(3.0_f32, self.route_col)));
-                // Locks and bridges on the way.
-                for c in &plan.locks {
-                    let p = v.project(self.proj.to_world(c.lon, c.lat));
-                    let col = if c.wait_s > 0.0 { WARN_COL } else { self.route_col };
-                    painter.rect(egui::Rect::from_center_size(p, Vec2::splat(9.0)), 2.0, halo, Stroke::new(2.0_f32, col), egui::StrokeKind::Middle);
-                }
-            }
-        } else if let (Some(a), Some(b)) = (&self.a, &self.b) {
-            // Busy or failed: dashed straight line for reference.
-            let (pa, pb) = (v.project(a.world), v.project(b.world));
-            painter.extend(egui::Shape::dashed_line(&[pa, pb], Stroke::new(2.0_f32, self.route_col.gamma_multiply(0.7)), 8.0, 6.0));
-        }
-
-        // Saved positions.
-        for bm in &self.bookmarks {
-            let p = v.project(crate::lonlat_to_world(v.scene, bm.lon, bm.lat));
-            if !ctx.screen_rect().expand(50.0).contains(p) {
-                continue;
-            }
-            star(&painter, p, 7.0, BM_COL, Stroke::new(1.0_f32, Color32::from_black_alpha(160)));
-            label(p, &bm.name, text_col);
-        }
-
-        // Search pick.
-        if let Some(h) = &self.highlight {
-            let p = v.project(h.world);
-            painter.circle_stroke(p, 11.0, Stroke::new(4.0_f32, halo));
-            painter.circle_stroke(p, 11.0, Stroke::new(2.5_f32, HL_COL));
-            label(p + Vec2::new(6.0, 0.0), &h.name, text_col);
-        }
-
-        // A and B.
-        for (m, col, t) in [(&self.a, A_COL, "A"), (&self.b, B_COL, "B")] {
-            if let Some(m) = m {
-                let p = v.project(m.world);
-                painter.circle(p, 9.0, col, Stroke::new(2.0_f32, Color32::WHITE));
-                painter.text(p, Align2::CENTER_CENTER, t, FontId::proportional(11.0), Color32::WHITE);
-            }
-        }
-
-        // Menu target.
-        if let Some((_, w)) = self.menu {
-            let p = v.project(w);
-            painter.circle_stroke(p, 5.0, Stroke::new(2.0_f32, text_col));
+            });
+        if !open {
+            self.panel.key_open = false;
         }
     }
 }
@@ -2178,106 +1441,8 @@ fn result_row(
     }
     r
 }
-pub(crate) fn star(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, stroke: Stroke) {
-    let pts: Vec<Pos2> = (0..10)
-        .map(|i| {
-            let a = std::f32::consts::PI * (i as f32 / 5.0) - std::f32::consts::FRAC_PI_2;
-            let rr = if i % 2 == 0 { r } else { r * 0.45 };
-            c + Vec2::new(a.cos(), a.sin()) * rr
-        })
-        .collect();
-    // Concave: draw as a fan of triangles from the centre, then the outline.
-    for i in 0..10 {
-        p.add(egui::Shape::convex_polygon(vec![c, pts[i], pts[(i + 1) % 10]], fill, Stroke::NONE));
-    }
-    p.add(egui::Shape::closed_line(pts, stroke));
-}
 
 /// (true bearing, distance nm) of each leg.
-/// The panel's view of a planned route.
-fn make_plan(r: &route::Route, grid: &DepthGrid, proj: Proj, speed_kn: f64, lock_wait_s: f64) -> Plan {
-    let ll = |w: &[f64; 2]| {
-        let (lon, lat) = proj.to_lonlat(*w);
-        (lat, lon)
-    };
-    let path: Vec<(f64, f64)> = r.points.iter().map(ll).collect();
-    let leg = |i: usize| geo::distance_nm(path[i], path[i + 1]) * 1852.0;
-    let distance_m: f64 = (0..path.len().saturating_sub(1)).map(leg).sum();
-    let n = path.len();
-    let connect_m = (
-        if r.snapped.0 && n > 2 { leg(0) } else { 0.0 },
-        if r.snapped.1 && n > 2 { leg(n - 2) } else { 0.0 },
-    );
-    let mut warnings = Vec::new();
-    if grid.assumed_depth {
-        warnings.push("This chart has no depths: all water is assumed deep enough.".to_string());
-    }
-    if r.snapped.0 || r.snapped.1 {
-        warnings.push("Start or end moved to the nearest navigable water.".to_string());
-    }
-    let locks: Vec<LockPass> = r
-        .locks
-        .iter()
-        .filter_map(|&l| grid.locks.get(l as usize))
-        .map(|l| {
-            let (lon, lat) = proj.to_lonlat(l.pos);
-            LockPass { name: l.name.clone(), lat, lon, wait_s: lock_wait_s }
-        })
-        .collect();
-    if !locks.is_empty() {
-        warnings.push("Lock chambers have no charted depth.".to_string());
-    }
-    // Fallback route: say where it is not navigable at the asked depth.
-    for c in &r.crossings {
-        let (from, to) = (ll(&c.from), ll(&c.to));
-        let len_m = geo::distance_nm(from, to) * 1852.0;
-        let what = match (c.land, c.depth_m) {
-            (true, Some(d)) => format!("land/structures and water charted from {d:.1} m"),
-            (true, None) => "land or a structure".to_string(),
-            (false, Some(d)) => format!("water charted from {d:.1} m"),
-            (false, None) => "too-shallow water".to_string(),
-        };
-        warnings.push(format!(
-            "No water route at this depth: crosses ~{:.0} m of {what} at {}. Check the chart there.",
-            len_m.max(10.0),
-            geo::fmt_pos(from.0, from.1)
-        ));
-    }
-    // Narrow passages the route uses (experimental option).
-    for c in &r.narrow {
-        let (from, to) = (ll(&c.from), ll(&c.to));
-        let len_m = geo::distance_nm(from, to) * 1852.0;
-        // Its narrowest width, if it has one (a point has none).
-        if let Some(w) = c.width.filter(|w| w.is_finite()) {
-            // Metres per world unit at the passage.
-            let m_per_unit = 40_075_016.686 * from.0.to_radians().cos() / (1u64 << proj.zoom) as f64 / crate::scene::TILE;
-            warnings.push(format!(
-                "Narrow passage (~{:.0} m long, ~{:.0} m wide at its narrowest) at {}: narrower than the planning grid shows, checked against the chart outlines. Check the chart there.",
-                len_m.max(10.0),
-                w * m_per_unit,
-                geo::fmt_pos(from.0, from.1)
-            ));
-            continue;
-        }
-        warnings.push(format!(
-            "Narrow passage (~{:.0} m long) at {}: narrower than the planning grid shows, checked against the chart outlines. Check the chart there.",
-            len_m.max(10.0),
-            geo::fmt_pos(from.0, from.1)
-        ));
-    }
-    Plan {
-        path,
-        distance_m,
-        sail_s: distance_m / (speed_kn.max(0.1) * 1852.0 / 3600.0),
-        wait_s: locks.iter().fold(0.0, |a, l| a + l.wait_s),
-        locks,
-        warnings,
-        fairway_m: r.on_waterway * distance_m,
-        connect_m,
-        expanded: r.expanded,
-    }
-}
-
 fn legs(v: &View, pts: &[[f64; 2]]) -> Vec<(f64, f64)> {
     pts.windows(2)
         .map(|w| {
@@ -2302,21 +1467,7 @@ fn fit(v: &mut View, pts: &[[f64; 2]]) {
     v.cam.set_zoom(z);
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     // Shift so the box is centred in the area right of the panel.
-    v.cam.center = [mid[0] - panel / 2.0 / v.cam.scale, mid[1]];
-}
-
-fn short_pos(v: &View, w: [f64; 2]) -> String {
-    let (lat, lon) = v.latlon(w);
-    format!("{:.4}, {:.4}", lat, lon)
-}
-
-fn fmt_nm(d: f64) -> String {
-    if d < 10.0 { format!("{d:.2} nm") } else { format!("{d:.1} nm") }
-}
-
-fn fmt_duration(h: f64) -> String {
-    let m = (h * 60.0).round() as i64;
-    if m < 60 { format!("{m} min") } else { format!("{} h {:02} min", m / 60, m % 60) }
+    v.place(mid, [(v.vp[0] + panel) / 2.0, v.vp[1] / 2.0]);
 }
 
 /// One labelled menu row of a grid. Returns the entry picked, if it differs
@@ -2358,177 +1509,6 @@ fn folder_row(ui: &mut egui::Ui, label: &str, tip: &str, dir: &mut Option<PathBu
     changed
 }
 
-/// A file in RustCPN's settings folder (`~/Library/Application Support/RustCPN/`,
-/// on Windows `%APPDATA%\RustCPN\`, on Linux `$XDG_CONFIG_HOME/RustCPN/`),
-/// or the path in `env` if set.
-pub fn config_file(env: &str, name: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env) {
-        return Some(p.into());
-    }
-    if cfg!(windows) {
-        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("RustCPN").join(name));
-    }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let base = if cfg!(any(target_os = "macos", target_os = "ios")) {
-        home.join("Library/Application Support")
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(home.join(".config"))
-    };
-    Some(base.join("RustCPN").join(name))
-}
-
-/// Route planner and display settings, saved to `settings.json`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Settings {
-    pub min_depth: f64,
-    pub pref_depth: f64,
-    pub shore_m: f64,
-    pub fairway_pct: f32,
-    pub use_areas: bool,
-    pub use_tracks: bool,
-    pub smooth_pct: f32,
-    pub speed_kn: f64,
-    pub lock_wait_min: f64,
-    /// Least width of a narrow passage (m).
-    pub narrow_width_m: f64,
-    pub night: bool,
-    pub advanced_open: bool,
-    /// Panel width (logical px).
-    pub panel_w: f32,
-    /// MSAA samples per pixel (1 = off).
-    pub msaa: u32,
-    /// Prefer the discrete GPU.
-    pub high_performance: bool,
-    /// Folder with the charts (None: look in `data/` by the program).
-    pub charts_dir: Option<PathBuf>,
-    /// Folder with the Mapbox GL styles (None: look for `style/`).
-    pub styles_dir: Option<PathBuf>,
-}
-
-pub const DEFAULTS: Settings = Settings {
-    min_depth: 3.0,
-    pref_depth: 6.0,
-    shore_m: 75.0,
-    fairway_pct: 20.0,
-    use_areas: true,
-    use_tracks: true,
-    smooth_pct: 5.0,
-    speed_kn: 6.0,
-    lock_wait_min: 60.0,
-    narrow_width_m: 5.0,
-    night: false,
-    advanced_open: false,
-    panel_w: 344.0,
-    msaa: 4,
-    high_performance: false,
-    charts_dir: None,
-    styles_dir: None,
-};
-
-/// Reads saved settings; missing or unreadable values keep their defaults.
-fn read_settings(p: &std::path::Path) -> Option<Settings> {
-    let text = std::fs::read_to_string(p).ok()?;
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        eprintln!("ignoring unreadable settings file {}", p.display());
-        return None;
-    };
-    let d = DEFAULTS;
-    let num = |k: &str, def: f64| v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite()).unwrap_or(def);
-    let flag = |k: &str, def: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(def);
-    let folder = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(PathBuf::from);
-    Some(Settings {
-        min_depth: num("min_depth_m", d.min_depth).clamp(0.0, 30.0),
-        pref_depth: num("prefer_depth_m", d.pref_depth).clamp(0.0, 20.0),
-        shore_m: num("keep_from_shore_m", d.shore_m).clamp(0.0, 300.0),
-        fairway_pct: num("prefer_fairways_pct", d.fairway_pct as f64).clamp(0.0, 50.0) as f32,
-        use_areas: flag("fairway_areas", d.use_areas),
-        use_tracks: flag("tracks_and_routes", d.use_tracks),
-        smooth_pct: num("corner_smoothing_pct", d.smooth_pct as f64).clamp(0.0, 20.0) as f32,
-        speed_kn: num("speed_kn", d.speed_kn).clamp(0.5, 60.0),
-        lock_wait_min: num("lock_wait_min", d.lock_wait_min).clamp(0.0, 600.0),
-        narrow_width_m: num("narrow_min_width_m", d.narrow_width_m).clamp(0.0, 50.0),
-        night: flag("night", d.night),
-        advanced_open: flag("advanced_routing_open", d.advanced_open),
-        panel_w: (num("panel_width", d.panel_w as f64) as f32).clamp(PANEL_MIN, PANEL_MAX),
-        msaa: v
-            .get("msaa_samples")
-            .and_then(|x| x.as_u64())
-            .map(|n| n as u32)
-            .filter(|n| MSAA_CHOICES.contains(n))
-            .unwrap_or(d.msaa),
-        high_performance: flag("high_performance_gpu", d.high_performance),
-        charts_dir: folder("charts_folder"),
-        styles_dir: folder("styles_folder"),
-    })
-}
-
-/// The chart and style folders from the saved settings.
-pub fn saved_folders() -> (Option<PathBuf>, Option<PathBuf>) {
-    let s = config_file("RUSTCPN_SETTINGS", "settings.json").as_deref().and_then(read_settings);
-    s.map(|s| (s.charts_dir, s.styles_dir)).unwrap_or_default()
-}
-
-fn write_settings(p: &std::path::Path, s: &Settings) -> anyhow::Result<()> {
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let v = serde_json::json!({
-        "min_depth_m": s.min_depth,
-        "prefer_depth_m": s.pref_depth,
-        "keep_from_shore_m": s.shore_m,
-        "prefer_fairways_pct": s.fairway_pct,
-        "fairway_areas": s.use_areas,
-        "tracks_and_routes": s.use_tracks,
-        "corner_smoothing_pct": s.smooth_pct,
-        "speed_kn": s.speed_kn,
-        "lock_wait_min": s.lock_wait_min,
-        "narrow_min_width_m": s.narrow_width_m,
-        "night": s.night,
-        "advanced_routing_open": s.advanced_open,
-        "panel_width": s.panel_w,
-        "msaa_samples": s.msaa,
-        "high_performance_gpu": s.high_performance,
-        "charts_folder": s.charts_dir.as_ref().map(|p| p.to_string_lossy()),
-        "styles_folder": s.styles_dir.as_ref().map(|p| p.to_string_lossy()),
-    });
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
-    std::fs::rename(tmp, p)?;
-    Ok(())
-}
-
-fn load_bookmarks(p: &std::path::Path) -> Vec<Bookmark> {
-    let Ok(text) = std::fs::read_to_string(p) else { return Vec::new() };
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&text) else {
-        eprintln!("ignoring unreadable bookmarks file {}", p.display());
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|it| {
-            Some(Bookmark {
-                name: it.get("name")?.as_str()?.to_string(),
-                lat: it.get("lat")?.as_f64()?,
-                lon: it.get("lon")?.as_f64()?,
-            })
-        })
-        .collect()
-}
-
-fn write_bookmarks(p: &std::path::Path, bms: &[Bookmark]) -> anyhow::Result<()> {
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let v: Vec<serde_json::Value> = bms
-        .iter()
-        .map(|b| serde_json::json!({ "name": b.name, "lat": b.lat, "lon": b.lon }))
-        .collect();
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
-    std::fs::rename(tmp, p)?;
-    Ok(())
-}
-
 /// egui context, its winit glue (absent when headless) and its wgpu painter.
 pub struct Gui {
     pub ctx: egui::Context,
@@ -2542,9 +1522,8 @@ pub struct Gui {
 impl Gui {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, window: Option<&winit::window::Window>) -> Gui {
         let ctx = egui::Context::default();
-        let winit = window.map(|w| {
-            egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, w, Some(w.scale_factor() as f32), None, None)
-        });
+        let winit =
+            window.map(|w| egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, w, Some(w.scale_factor() as f32), None, None));
         Gui {
             ctx,
             winit,
@@ -2567,7 +1546,14 @@ impl Gui {
         out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(std::time::Duration::MAX)
     }
 
-    pub fn paint(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, size: [u32; 2]) {
+    pub fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+    ) {
         for (id, delta) in &self.textures.set {
             self.renderer.update_texture(device, queue, *id, delta);
         }
@@ -2598,24 +1584,23 @@ impl Gui {
 
 /// Which part of the panel is shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub(crate) enum Tab {
     Route,
     Saved,
 }
 
 /// Which part of Settings is shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SetTab {
+pub(crate) enum SetTab {
     Routing,
     Chart,
     Display,
 }
 
-/// Limits of the panel width, and the gap between floating controls and
-/// the window edge.
-const PANEL_MIN: f32 = 280.0;
-const PANEL_MAX: f32 = 640.0;
-const EDGE: f32 = 12.0;
+/// The gap between floating controls and the window edge.
+pub(crate) const EDGE: f32 = 12.0;
+/// How long the label beside the compass shows (seconds).
+const HINT_S: f64 = 1.5;
 
 /// A routing preset: the cost settings it sets.
 struct Preset {
@@ -2635,39 +1620,11 @@ impl Tools {
     /// The preset the current settings match, if any.
     fn preset(&self) -> Option<usize> {
         PRESETS.iter().position(|p| {
-            (p.pref_depth - self.pref_depth).abs() < 1e-6 && (p.shore_m - self.shore_m).abs() < 1e-6 && (p.fairway_pct - self.fairway_pct).abs() < 1e-3
+            (p.pref_depth - self.pref_depth).abs() < 1e-6
+                && (p.shore_m - self.shore_m).abs() < 1e-6
+                && (p.fairway_pct - self.fairway_pct).abs() < 1e-3
         })
     }
-}
-
-/// egui's light or dark look, with rounder corners and a little more room.
-pub(crate) fn apply_theme(ctx: &egui::Context, night: bool) {
-    let mut style = (*ctx.style()).clone();
-    style.visuals = if night { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let vis = &mut style.visuals;
-    vis.window_corner_radius = egui::CornerRadius::same(12);
-    vis.menu_corner_radius = egui::CornerRadius::same(8);
-    for w in [&mut vis.widgets.noninteractive, &mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active, &mut vis.widgets.open] {
-        w.corner_radius = egui::CornerRadius::same(6);
-    }
-    if !night {
-        vis.window_fill = Color32::WHITE;
-        vis.panel_fill = Color32::WHITE;
-        vis.extreme_bg_color = Color32::from_rgb(241, 244, 247);
-        vis.faint_bg_color = Color32::from_rgb(246, 248, 250);
-        vis.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(214, 220, 227);
-        vis.widgets.inactive.weak_bg_fill = Color32::from_rgb(232, 236, 241);
-        vis.widgets.inactive.bg_fill = Color32::from_rgb(232, 236, 241);
-        vis.hyperlink_color = Color32::from_rgb(11, 92, 173);
-    }
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 4.0);
-    style.spacing.interact_size.y = 24.0;
-    use egui::TextStyle;
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
-    ctx.set_style(style);
 }
 
 /// The panel's colours, from the current light or dark visuals.
@@ -2736,14 +1693,13 @@ fn value_box(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> 
 /// A bordered box around a group of controls.
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let p = pal(ui);
-    egui::Frame::default()
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
+    egui::Frame::default().stroke(Stroke::new(1.0_f32, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(
+        ui,
+        |ui| {
             ui.set_width(ui.available_width());
             add(ui);
-        });
+        },
+    );
 }
 
 /// A row of equal buttons, one selected: the tab strip (`tabs`) or a
@@ -3037,57 +1993,16 @@ fn scale_bar(v: &View) -> Option<(f32, String)> {
     let c = [v.vp[0] / 2.0, v.vp[1] / 2.0];
     let a = v.latlon(v.cam.screen_to_world(c, v.vp));
     let b = v.latlon(v.cam.screen_to_world([c[0] + 100.0, c[1]], v.vp));
-    let m_per_px = geo::distance_nm(a, b) * 1852.0 / 100.0;
+    let m_per_px = geo::distance_nm(a, b) * M_PER_NM / 100.0;
     if !(m_per_px > 0.0) {
         return None;
     }
-    const STEPS: [(f64, &str); 16] = [
-        (10.0, "10 m"),
-        (20.0, "20 m"),
-        (50.0, "50 m"),
-        (100.0, "100 m"),
-        (200.0, "200 m"),
-        (0.25 * 1852.0, "¼ nm"),
-        (0.5 * 1852.0, "½ nm"),
-        (1852.0, "1 nm"),
-        (2.0 * 1852.0, "2 nm"),
-        (5.0 * 1852.0, "5 nm"),
-        (10.0 * 1852.0, "10 nm"),
-        (20.0 * 1852.0, "20 nm"),
-        (50.0 * 1852.0, "50 nm"),
-        (100.0 * 1852.0, "100 nm"),
-        (200.0 * 1852.0, "200 nm"),
-        (500.0 * 1852.0, "500 nm"),
-    ];
-    let (m, label) = STEPS.iter().rev().find(|(m, _)| m / m_per_px <= 100.0).or(STEPS.first())?;
-    Some(((m / m_per_px) as f32, label.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_round_trip() {
-        let p = std::env::temp_dir().join(format!("rustcpn-settings-{}.json", std::process::id()));
-        let s = Settings { min_depth: 2.5, pref_depth: 8.0, night: true, advanced_open: true, use_tracks: false, narrow_width_m: 7.5, msaa: 2, high_performance: true, charts_dir: Some("C:\\Charts".into()), styles_dir: Some("/x/style".into()), ..DEFAULTS };
-        write_settings(&p, &s).unwrap();
-        assert_eq!(read_settings(&p), Some(s));
-        // Unknown or missing keys fall back to defaults.
-        std::fs::write(&p, r#"{"speed_kn": 7.5, "something_else": 1}"#).unwrap();
-        assert_eq!(read_settings(&p), Some(Settings { speed_kn: 7.5, ..DEFAULTS }));
-        std::fs::remove_file(&p).ok();
-    }
-
-    #[test]
-    fn bookmarks_round_trip() {
-        let p = std::env::temp_dir().join(format!("rustcpn-bm-{}.json", std::process::id()));
-        let bms = vec![Bookmark { name: "Sandhamn \"gästhamn\"".into(), lat: 59.2875, lon: 18.9125 }];
-        write_bookmarks(&p, &bms).unwrap();
-        let back = load_bookmarks(&p);
-        std::fs::remove_file(&p).ok();
-        assert_eq!(back.len(), 1);
-        assert_eq!(back[0].name, bms[0].name);
-        assert_eq!((back[0].lat, back[0].lon), (59.2875, 18.9125));
-    }
+    // 10–200 m, ¼ and ½ nm, then 1–500 nm.
+    let steps = units::round_steps(10.0, 200.0)
+        .map(|m| (m, format!("{m} m")))
+        .chain([(0.25 * M_PER_NM, "¼ nm".to_string()), (0.5 * M_PER_NM, "½ nm".to_string())])
+        .chain(units::round_steps(1.0, 500.0).map(|n| (n * M_PER_NM, format!("{n} nm"))));
+    let steps: Vec<(f64, String)> = steps.collect();
+    let (m, label) = steps.iter().rev().find(|(m, _)| m / m_per_px <= 100.0).or(steps.first())?;
+    Some(((m / m_per_px) as f32, label.clone()))
 }

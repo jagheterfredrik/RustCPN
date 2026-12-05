@@ -68,11 +68,8 @@ fn parse_line_style(n: Node) -> LineStyle {
         width: p.attribute("width").and_then(|w| w.parse().ok()).unwrap_or(0.32),
         color: child(p, "color").and_then(|c| c.text()).unwrap_or("CHBLK").trim().to_string(),
     });
-    let dashes = n
-        .children()
-        .filter(|c| c.tag_name().name() == "dash")
-        .filter_map(|d| Some((num(d, "start")?, num(d, "length")?)))
-        .collect();
+    let dashes =
+        n.children().filter(|c| c.tag_name().name() == "dash").filter_map(|d| Some((num(d, "start")?, num(d, "length")?))).collect();
     let symbols = n
         .children()
         .filter(|c| c.tag_name().name() == "symbol")
@@ -92,10 +89,10 @@ fn read_dir_xml(dir: &Path) -> Vec<(String, String)> {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().is_some_and(|x| x == "xml") {
-                if let (Some(stem), Ok(s)) = (p.file_stem(), std::fs::read_to_string(&p)) {
-                    out.push((stem.to_string_lossy().into_owned(), s));
-                }
+            if p.extension().is_some_and(|x| x == "xml")
+                && let (Some(stem), Ok(s)) = (p.file_stem(), std::fs::read_to_string(&p))
+            {
+                out.push((stem.to_string_lossy().into_owned(), s));
             }
         }
     }
@@ -141,10 +138,10 @@ impl Catalogue {
         }
         for p in doc.descendants().filter(|n| n.tag_name().name() == "palette") {
             let name = p.attribute("name").unwrap_or("Day").to_string();
-            if let Some(f) = p.attribute("css") {
-                if let Ok(s) = std::fs::read_to_string(root.join("Symbols").join(f)) {
-                    css.insert(name.clone(), s);
-                }
+            if let Some(f) = p.attribute("css")
+                && let Ok(s) = std::fs::read_to_string(root.join("Symbols").join(f))
+            {
+                css.insert(name.clone(), s);
             }
             let mut m = HashMap::new();
             for item in p.children().filter(|n| n.tag_name().name() == "item") {
@@ -162,11 +159,7 @@ impl Catalogue {
             let r = doc.root_element();
             let parts = match r.tag_name().name() {
                 "lineStyle" => vec![parse_line_style(r)],
-                "compositeLineStyle" => r
-                    .children()
-                    .filter(|c| c.tag_name().name() == "lineStyle")
-                    .map(parse_line_style)
-                    .collect(),
+                "compositeLineStyle" => r.children().filter(|c| c.tag_name().name() == "lineStyle").map(parse_line_style).collect(),
                 _ => continue,
             };
             line_styles.insert(name, parts);

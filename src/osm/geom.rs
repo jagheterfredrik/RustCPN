@@ -109,11 +109,9 @@ pub fn clip_polyline(line: &[Pt], r: &Rect) -> Vec<Piece> {
                 let pa = lerp(a, b, t0);
                 let pb = lerp(a, b, t1);
                 let entered = t0 > 0.0;
-                if entered {
-                    if let Some(mut p) = cur.take() {
-                        p.cut_end = true;
-                        out.push(p);
-                    }
+                if entered && let Some(mut p) = cur.take() {
+                    p.cut_end = true;
+                    out.push(p);
                 }
                 let p = cur.get_or_insert_with(|| Piece { pts: vec![pa], cut_start: entered, cut_end: false });
                 if p.pts.last() != Some(&pa) {
@@ -235,10 +233,7 @@ pub fn label_point(poly: &Polygon) -> Option<Pt> {
         }
     }
     xs.sort_by(f64::total_cmp);
-    xs.chunks_exact(2)
-        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-        .map(|s| [(s[0] + s[1]) / 2.0, y])
-        .or(Some(ext[0]))
+    xs.as_chunks::<2>().0.iter().max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0]))).map(|s| [(s[0] + s[1]) / 2.0, y]).or(Some(ext[0]))
 }
 
 /// Longitude/latitude → Web Mercator world coordinates in [0, 1]², y down.

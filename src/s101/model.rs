@@ -144,14 +144,7 @@ fn inside(rings: &[Vec<[i32; 2]>], p: [i32; 2]) -> bool {
 
 /// The S-57 class a combined buoy or beacon layer stands for.
 fn classify_mark(f: &Feature, buoy: bool) -> &'static str {
-    let colours: Vec<i64> = f
-        .props
-        .get("COLOUR")
-        .map(parse_values)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let colours: Vec<i64> = f.props.get("COLOUR").map(parse_values).unwrap_or_default().iter().filter_map(|s| s.parse().ok()).collect();
     let has = |k: &str| f.props.contains_key(k);
     let pick = |b: &'static str, c: &'static str| if buoy { b } else { c };
     if has("CATLAM") {
@@ -227,8 +220,7 @@ impl Mapper {
         // An S-57 attribute that became a complex attribute (SECTR1 →
         // sectorLimitOne/sectorBearing): fill its first required member.
         if let Some(c) = self.complex_alias.get(key) {
-            let Some(first) = fc.complex.get(c).and_then(|ca| ca.bindings.iter().find(|b| fc.simple.contains_key(&b.attr)))
-            else {
+            let Some(first) = fc.complex.get(c).and_then(|ca| ca.bindings.iter().find(|b| fc.simple.contains_key(&b.attr))) else {
                 return;
             };
             let Some(chains) = self.paths.get(&f.code).and_then(|m| m.get(&first.attr)) else { return };
@@ -245,19 +237,14 @@ impl Mapper {
         let mut at: HashMap<[i32; 2], usize> = HashMap::new();
         let mut spatial_features: Vec<Vec<usize>> = Vec::new();
         let mut topmarks: Vec<([i32; 2], &Feature)> = Vec::new();
-        let point_layers: std::collections::HashSet<String> = layers
-            .iter()
-            .filter_map(|(n, _)| n.strip_suffix("_POINT").map(str::to_string))
-            .collect();
+        let point_layers: std::collections::HashSet<String> =
+            layers.iter().filter_map(|(n, _)| n.strip_suffix("_POINT").map(str::to_string)).collect();
 
         for (li, (name, feats)) in layers.iter().enumerate() {
             if name.ends_with("_LINE_CUT") || name.starts_with("HG_") || *name == "LIGHT_SECTORS" {
                 continue;
             }
-            let base = ["_POLYGON", "_AREA", "_POINT", "_LINE"]
-                .iter()
-                .find_map(|s| name.strip_suffix(s))
-                .unwrap_or(name);
+            let base = ["_POLYGON", "_AREA", "_POINT", "_LINE"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(name);
             for (fi, f) in feats.iter().enumerate() {
                 let class: &str = match base {
                     "BOYS" => classify_mark(f, true),
@@ -290,11 +277,7 @@ impl Mapper {
                         "LightAllAround".to_string()
                     }
                 } else {
-                    cands
-                        .iter()
-                        .find(|c| fc.features[*c].primitives.iter().any(|p| p == wants))
-                        .unwrap_or(&cands[0])
-                        .clone()
+                    cands.iter().find(|c| fc.features[*c].primitives.iter().any(|p| p == wants)).unwrap_or(&cands[0]).clone()
                 };
                 let Some(ft) = fc.features.get(&code) else { continue };
                 let permits = |p: &str| ft.primitives.iter().any(|x| x == p);
@@ -347,10 +330,10 @@ impl Mapper {
                 if base == "LIGHTHOUSES" {
                     self.add_attr(fc, &mut g, "CATLMK", &Value::Num(17.0));
                 }
-                if g.attrs.keys().any(|(p, c)| c == "name" && p.starts_with("featureName")) {
-                    if let Some(chain) = self.chain(fc, &g.code, "nameUsage", "") {
-                        g.set(&chain, "nameUsage", vec!["1".into()]);
-                    }
+                if g.attrs.keys().any(|(p, c)| c == "name" && p.starts_with("featureName"))
+                    && let Some(chain) = self.chain(fc, &g.code, "nameUsage", "")
+                {
+                    g.set(&chain, "nameUsage", vec!["1".into()]);
                 }
                 if prim == Prim::MultiPoint {
                     g.z = ["ZVALUE", "VALSOU", "DEPTH"].iter().find_map(|k| f.num(k));
@@ -370,8 +353,7 @@ impl Mapper {
             .filter_map(|f| Some((f.num("DRVAL1")?, &f.parts)))
             .collect();
         for g in out.iter_mut().filter(|g| g.prim == Prim::Point) {
-            let Some(chain) = self.paths.get(&g.code).and_then(|m| m.get("surroundingDepth")).and_then(|c| c.first().cloned())
-            else {
+            let Some(chain) = self.paths.get(&g.code).and_then(|m| m.get("surroundingDepth")).and_then(|c| c.first().cloned()) else {
                 continue;
             };
             let (li, fi) = g.src;
@@ -403,8 +385,11 @@ impl Mapper {
             let code = out[s].code.clone();
             for (k57, k101) in [("TOPSHP", "topmarkDaymarkShape"), ("COLOUR", "colour"), ("COLPAT", "colourPattern")] {
                 let Some(v) = t.props.get(k57) else { continue };
-                if let Some(chain) =
-                    self.paths.get(&code).and_then(|m| m.get(k101)).and_then(|cs| cs.iter().find(|c| c.first().is_some_and(|x| x == "topmark")))
+                if let Some(chain) = self
+                    .paths
+                    .get(&code)
+                    .and_then(|m| m.get(k101))
+                    .and_then(|cs| cs.iter().find(|c| c.first().is_some_and(|x| x == "topmark")))
                 {
                     out[s].set(&chain.clone(), k101, parse_values(v));
                 }
@@ -457,17 +442,10 @@ mod tests {
         let m = Mapper::new(&fc);
         let square = vec![vec![[0, 0], [100, 0], [100, 100], [0, 100]]];
         let depare = [feat(GeomType::Polygon, square, &[("DRVAL1", Value::Num(3.0))])];
-        let buoy = [feat(
-            GeomType::Point,
-            vec![vec![[50, 50]]],
-            &[("COLOUR", Value::Str("[4]".into())), ("OBJNAM", Value::Str("Kobben".into()))],
-        )];
+        let buoy =
+            [feat(GeomType::Point, vec![vec![[50, 50]]], &[("COLOUR", Value::Str("[4]".into())), ("OBJNAM", Value::Str("Kobben".into()))])];
         let top = [feat(GeomType::Point, vec![vec![[50, 50]]], &[("TOPSHP", Value::Num(1.0))])];
-        let light = [feat(
-            GeomType::Point,
-            vec![vec![[50, 50]]],
-            &[("SECTR1", Value::Num(120.5)), ("SECTR2", Value::Num(200.0))],
-        )];
+        let light = [feat(GeomType::Point, vec![vec![[50, 50]]], &[("SECTR1", Value::Num(120.5)), ("SECTR2", Value::Num(200.0))])];
         let layers: Vec<(&str, &[Feature])> =
             vec![("DEPARE", &depare[..]), ("BOYLAT", &buoy[..]), ("TOPMAR", &top[..]), ("LIGHTS", &light[..])];
         let (fs, spatial) = m.tile(&fc, &layers);

@@ -52,7 +52,8 @@ pub fn offset(lon: f64, lat: f64, deg: f64, d: f64) -> (f64, f64) {
     (lon + dlon.to_degrees(), lat + dlat.to_degrees())
 }
 
-fn now() -> f64 {
+/// Seconds since 1970, now.
+pub fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
@@ -86,9 +87,14 @@ impl Gps {
             Gps::Sim { start, knots, course, t0 } => {
                 // A new fix each second, as a receiver would give.
                 let t = now().floor();
-                let speed = knots * 1852.0 / 3600.0;
+                let speed = crate::units::kn_to_ms(*knots);
                 let (lon, lat) = offset(start.0, start.1, *course, speed * (t - t0).max(0.0));
-                Some(Fix { lon, lat, speed: Some(speed), course: Some(*course), accuracy: 5.0, time: t })
+                // RUSTCPN_SIM_ACCURACY=M and RUSTCPN_SIM_AGE=S give a poor or
+                // stale fix (for trying the GPS warnings).
+                let dbg = crate::debug::debug();
+                let accuracy = dbg.sim_accuracy.unwrap_or(5.0);
+                let time = t - dbg.sim_age.unwrap_or(0.0);
+                Some(Fix { lon, lat, speed: Some(speed), course: Some(*course), accuracy, time })
             }
         }
     }
@@ -97,6 +103,8 @@ impl Gps {
 /// The local time zone's offset from UTC in seconds (0 where unknown).
 pub fn utc_offset() -> i64 {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
+    // SAFETY: `+[NSTimeZone localTimeZone]` returns an NSTimeZone (checked
+    // for nil) and `secondsFromGMT` an NSInteger, as declared here.
     unsafe {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
@@ -137,6 +145,7 @@ mod ios {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send, msg_send_id};
 
+    // Links CoreLocation so its classes exist at run time; declares nothing.
     #[link(name = "CoreLocation", kind = "framework")]
     unsafe extern "C" {}
 
@@ -147,6 +156,8 @@ mod ios {
         longitude: f64,
     }
 
+    // SAFETY: `Coordinate` is `repr(C)` with the two doubles of
+    // CLLocationCoordinate2D in the same order, which is what the encoding says.
     unsafe impl Encode for Coordinate {
         const ENCODING: Encoding = Encoding::Struct("CLLocationCoordinate2D", &[f64::ENCODING, f64::ENCODING]);
     }
@@ -160,6 +171,10 @@ mod ios {
 
     impl Location {
         pub fn start() -> Location {
+            // SAFETY: CLLocationManager's documented selectors, each sent
+            // with its argument type (CLLocationAccuracy and CLLocationDistance
+            // are doubles, CLActivityType an NSInteger, BOOL a bool); `new`
+            // returns a retained object, never nil.
             unsafe {
                 let manager: Retained<AnyObject> = msg_send_id![class!(CLLocationManager), new];
                 // kCLLocationAccuracyBestForNavigation, kCLDistanceFilterNone,
@@ -167,6 +182,9 @@ mod ios {
                 let _: () = msg_send![&*manager, setDesiredAccuracy: -2.0f64];
                 let _: () = msg_send![&*manager, setDistanceFilter: -1.0f64];
                 let _: () = msg_send![&*manager, setActivityType: 4isize];
+                // Left to itself iOS stops updating while the boat seems
+                // still (drifting, slow in a harbour) and resumes late.
+                let _: () = msg_send![&*manager, setPausesLocationUpdatesAutomatically: false];
                 let _: () = msg_send![&*manager, requestWhenInUseAuthorization];
                 let _: () = msg_send![&*manager, startUpdatingLocation];
                 Location { manager }
@@ -174,6 +192,9 @@ mod ios {
         }
 
         pub fn latest(&self) -> Option<Fix> {
+            // SAFETY: `location` may be nil (an Option); a CLLocation's
+            // `coordinate` is a CLLocationCoordinate2D (`Coordinate`), its
+            // speed, course and accuracy doubles, and `timestamp` an NSDate.
             unsafe {
                 let loc: Option<Retained<AnyObject>> = msg_send_id![&*self.manager, location];
                 let loc = loc?;
@@ -197,8 +218,12 @@ mod ios {
     }
 
     pub fn haptic() {
+        // SAFETY: alloc + `initWithStyle:` (an NSInteger;
+        // UIImpactFeedbackStyleMedium) on UIImpactFeedbackGenerator, the
+        // result checked for nil, then `impactOccurred` (no arguments).
         unsafe {
-            let g: Option<Retained<AnyObject>> = msg_send_id![msg_send_id![class!(UIImpactFeedbackGenerator), alloc], initWithStyle: 1isize];
+            let g: Option<Retained<AnyObject>> =
+                msg_send_id![msg_send_id![class!(UIImpactFeedbackGenerator), alloc], initWithStyle: 1isize];
             if let Some(g) = g {
                 let _: () = msg_send![&*g, impactOccurred];
             }
@@ -206,6 +231,8 @@ mod ios {
     }
 
     pub fn keep_awake(on: bool) {
+        // SAFETY: `+[UIApplication sharedApplication]` (checked for nil) and
+        // its `idleTimerDisabled` BOOL property.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
             if !app.is_null() {

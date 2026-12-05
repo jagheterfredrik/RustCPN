@@ -57,12 +57,7 @@ impl Feature {
     /// S-57 list attributes come as "[3,4,3]"; return the first element.
     pub fn list_first(&self, key: &str) -> Option<i64> {
         let s = self.str(key)?;
-        s.trim_matches(|c| c == '[' || c == ']')
-            .split(',')
-            .next()?
-            .trim()
-            .parse()
-            .ok()
+        s.trim_matches(|c| c == '[' || c == ']').split(',').next()?.trim().parse().ok()
     }
 }
 
@@ -89,10 +84,7 @@ impl<'a> Reader<'a> {
         let mut r = 0u64;
         let mut shift = 0;
         loop {
-            let byte = *self
-                .b
-                .get(self.i)
-                .ok_or_else(|| anyhow::anyhow!("truncated varint"))?;
+            let byte = *self.b.get(self.i).ok_or_else(|| anyhow::anyhow!("truncated varint"))?;
             self.i += 1;
             r |= ((byte & 0x7f) as u64) << shift;
             if byte & 0x80 == 0 {
@@ -275,23 +267,14 @@ fn decode_layer(b: &[u8]) -> anyhow::Result<Layer> {
             }
         }
         let mut props = HashMap::with_capacity(tags.len() / 2);
-        for kv in tags.chunks_exact(2) {
+        for kv in tags.as_chunks::<2>().0 {
             if let (Some(k), Some(v)) = (keys.get(kv[0] as usize), values.get(kv[1] as usize)) {
                 props.insert(k.clone(), v.clone());
             }
         }
-        features.push(Feature {
-            id,
-            geom_type: gt,
-            parts: decode_geometry(&geom, gt),
-            props,
-        });
+        features.push(Feature { id, geom_type: gt, parts: decode_geometry(&geom, gt), props });
     }
-    Ok(Layer {
-        name,
-        extent,
-        features,
-    })
+    Ok(Layer { name, extent, features })
 }
 
 #[cfg(test)]

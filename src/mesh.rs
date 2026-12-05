@@ -322,7 +322,9 @@ impl Mesh {
             .collect();
         let rock_feats: Vec<(u8, Feat)> = rocks.iter().map(|(c, r)| (*c, Feat::new(r))).collect();
         let deep_enough = |p: P| -> bool {
-            let Some(t) = feats.iter().find(|f| p[0] >= f.t.min[0] && p[1] >= f.t.min[1] && p[0] < f.t.max[0] && p[1] < f.t.max[1]) else { return false };
+            let Some(t) = feats.iter().find(|f| p[0] >= f.t.min[0] && p[1] >= f.t.min[1] && p[0] < f.t.max[0] && p[1] < f.t.max[1]) else {
+                return false;
+            };
             let mut code = if t.t.water { 63 } else { 0 };
             for (c, f) in &t.areas {
                 if *c > code && f.holds(p) {
@@ -529,7 +531,11 @@ impl Mesh {
                 let (sp, sq) = (self.solid[self.tri[t][j]], self.solid[self.tri[t][(j + 1) % 3]]);
                 // Going out of a triangle wound anticlockwise, the edge's
                 // end is to the left.
-                let ((l, sl), (r, sr)) = if cross(self.corner(t, 0), self.corner(t, 1), self.corner(t, 2)) > 0.0 { ((q, sq), (p, sp)) } else { ((p, sp), (q, sq)) };
+                let ((l, sl), (r, sr)) = if cross(self.corner(t, 0), self.corner(t, 1), self.corner(t, 2)) > 0.0 {
+                    ((q, sq), (p, sp))
+                } else {
+                    ((p, sp), (q, sq))
+                };
                 let len = dist(l, r);
                 // Shortened from both ends by the margin, but never to less
                 // than its middle 40%: held to the exact middle of every
@@ -541,13 +547,15 @@ impl Mesh {
                 let near = |c: P| 0.5 * dist(c, pa).min(dist(c, pb));
                 // Only from ends that are corners of something in the way:
                 // a corner of a depth contour is nothing to keep off.
-                let cut = |c: P, solid: bool| if solid && len > 0.0 { (0.3 * len).min(ask.margin.max(0.0)).min(near(c)) / len } else { 0.0 };
+                let cut =
+                    |c: P, solid: bool| if solid && len > 0.0 { (0.3 * len).min(ask.margin.max(0.0)).min(near(c)) / len } else { 0.0 };
                 let (kl, kr) = (cut(l, sl), cut(r, sr));
-                portals.push(([l[0] + (r[0] - l[0]) * kl, l[1] + (r[1] - l[1]) * kl], [r[0] + (l[0] - r[0]) * kr, r[1] + (l[1] - r[1]) * kr]));
+                portals
+                    .push(([l[0] + (r[0] - l[0]) * kl, l[1] + (r[1] - l[1]) * kl], [r[0] + (l[0] - r[0]) * kr, r[1] + (l[1] - r[1]) * kr]));
             }
             // Drop the small kinks from stepping edge middle to edge
-        // middle, by less than a quarter of the narrowest place (where the
-        // path is in the middle).
+            // middle, by less than a quarter of the narrowest place (where the
+            // path is in the middle).
             let path = funnel(pa, pb, &portals);
             let tol = if width.is_finite() { (width / 4.0).min(ask.margin).min(ask.hazard_r) } else { ask.margin.min(ask.hazard_r) };
             points.extend(simplify(&path, tol));
@@ -642,7 +650,8 @@ mod tests {
             areas: vec![(21, rect(-10.0, -10.0, 410.0, 210.0))],
             land: vec![rect(190.0, -10.0, 210.0, 100.0 - gap / 2.0), rect(190.0, 100.0 + gap / 2.0, 210.0, 210.0)],
             walls: Vec::new(),
-            hazards: Vec::new(), marks: Vec::new(),
+            hazards: Vec::new(),
+            marks: Vec::new(),
             water: false,
         }
     }
@@ -660,7 +669,12 @@ mod tests {
 
     /// Where the path crosses x.
     fn y_at(p: &Passage, x: f64) -> Vec<f64> {
-        let mut ys: Vec<f64> = p.points.windows(2).filter(|w| (w[0][0] - x) * (w[1][0] - x) <= 0.0 && w[0][0] != w[1][0]).map(|w| w[0][1] + (w[1][1] - w[0][1]) * (x - w[0][0]) / (w[1][0] - w[0][0])).collect();
+        let mut ys: Vec<f64> = p
+            .points
+            .windows(2)
+            .filter(|w| (w[0][0] - x) * (w[1][0] - x) <= 0.0 && w[0][0] != w[1][0])
+            .map(|w| w[0][1] + (w[1][1] - w[0][1]) * (x - w[0][0]) / (w[1][0] - w[0][0]))
+            .collect();
         ys.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         ys
     }
@@ -717,10 +731,20 @@ mod tests {
             areas: vec![(21, rect(-10.0, -10.0, 410.0, 210.0))],
             land: vec![
                 vec![vec![[100.0, -10.0], [300.0, -10.0], [300.0, 90.0], [250.0, 90.0], [200.0, 90.0], [150.0, 90.0], [100.0, 90.0]]],
-                vec![vec![[100.0, 110.0], [125.0, 110.0], [175.0, 110.0], [225.0, 110.0], [275.0, 110.0], [300.0, 110.0], [300.0, 210.0], [100.0, 210.0]]],
+                vec![vec![
+                    [100.0, 110.0],
+                    [125.0, 110.0],
+                    [175.0, 110.0],
+                    [225.0, 110.0],
+                    [275.0, 110.0],
+                    [300.0, 110.0],
+                    [300.0, 210.0],
+                    [100.0, 210.0],
+                ]],
             ],
             walls: Vec::new(),
-            hazards: Vec::new(), marks: Vec::new(),
+            hazards: Vec::new(),
+            marks: Vec::new(),
             water: false,
         };
         let a = Ask { margin: 50.0, ..ask(0.0) };
@@ -745,7 +769,16 @@ mod tests {
             r.extend([[x, 210.0], [x, -10.0]]);
             vec![r]
         };
-        let s = Shapes { min: [0.0, 0.0], max: [400.0, 200.0], areas: vec![(21, side(-10.0)), (41, side(410.0))], land: Vec::new(), walls: Vec::new(), hazards: Vec::new(), marks: Vec::new(), water: false };
+        let s = Shapes {
+            min: [0.0, 0.0],
+            max: [400.0, 200.0],
+            areas: vec![(21, side(-10.0)), (41, side(410.0))],
+            land: Vec::new(),
+            walls: Vec::new(),
+            hazards: Vec::new(),
+            marks: Vec::new(),
+            water: false,
+        };
         let (a, b) = ([50.0, 95.0], [350.0, 105.0]);
         let p = passage(std::slice::from_ref(&s), a, b, [0.0, 0.0], [400.0, 200.0], &Ask { margin: 30.0, ..ask(0.0) }).expect("passage");
         assert_eq!(p.points, vec![a, b]);
@@ -793,7 +826,8 @@ mod tests {
             areas: vec![(21, rect(x0 - 5.0, -10.0, x1 + 5.0, 210.0))],
             land: whole.land.iter().map(|l| rect(l[0][0][0].max(x0 - 5.0), l[0][0][1], l[0][2][0].min(x1 + 5.0), l[0][2][1])).collect(),
             walls: Vec::new(),
-            hazards: Vec::new(), marks: Vec::new(),
+            hazards: Vec::new(),
+            marks: Vec::new(),
             water: false,
         };
         let tiles = [half(0.0, 200.0), half(200.0, 400.0)];

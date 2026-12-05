@@ -56,11 +56,7 @@ fn text(n: Node, name: &str) -> String {
 }
 
 fn aliases(n: Node) -> Vec<String> {
-    n.children()
-        .filter(|c| c.tag_name().name() == "alias")
-        .filter_map(|c| c.text())
-        .map(|s| s.trim().to_string())
-        .collect()
+    n.children().filter(|c| c.tag_name().name() == "alias").filter_map(|c| c.text()).map(|s| s.trim().to_string()).collect()
 }
 
 fn bindings(n: Node, tag: &str) -> Vec<Binding> {
@@ -70,9 +66,9 @@ fn bindings(n: Node, tag: &str) -> Vec<Binding> {
             let attr = child(b, "attribute")?.attribute("ref")?.to_string();
             let m = child(b, "multiplicity");
             let lower = m.map(|m| text(m, "lower")).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let upper = m.and_then(|m| child(m, "upper")).and_then(|u| {
-                if u.attribute("infinite") == Some("true") { None } else { u.text()?.trim().parse().ok() }
-            });
+            let upper = m
+                .and_then(|m| child(m, "upper"))
+                .and_then(|u| if u.attribute("infinite") == Some("true") { None } else { u.text()?.trim().parse().ok() });
             Some(Binding { attr, lower, upper })
         })
         .collect()
@@ -86,17 +82,12 @@ impl Fc {
             match n.tag_name().name() {
                 "S100_FC_SimpleAttribute" => {
                     let code = text(n, "code");
-                    fc.simple.insert(
-                        code.clone(),
-                        SimpleAttr { code, aliases: aliases(n), value_type: text(n, "valueType") },
-                    );
+                    fc.simple.insert(code.clone(), SimpleAttr { code, aliases: aliases(n), value_type: text(n, "valueType") });
                 }
                 "S100_FC_ComplexAttribute" => {
                     let code = text(n, "code");
-                    fc.complex.insert(
-                        code.clone(),
-                        ComplexAttr { code, aliases: aliases(n), bindings: bindings(n, "subAttributeBinding") },
-                    );
+                    fc.complex
+                        .insert(code.clone(), ComplexAttr { code, aliases: aliases(n), bindings: bindings(n, "subAttributeBinding") });
                 }
                 "S100_FC_FeatureType" => {
                     let code = text(n, "code");
@@ -106,10 +97,8 @@ impl Fc {
                         .filter_map(|c| c.text())
                         .map(|s| s.trim().to_string())
                         .collect();
-                    fc.features.insert(
-                        code.clone(),
-                        FeatureType { aliases: aliases(n), bindings: bindings(n, "attributeBinding"), primitives },
-                    );
+                    fc.features
+                        .insert(code.clone(), FeatureType { aliases: aliases(n), bindings: bindings(n, "attributeBinding"), primitives });
                 }
                 "S100_FC_InformationType" => fc.information.push(text(n, "code")),
                 "S100_FC_InformationAssociation" => fc.info_assocs.push(text(n, "code")),
@@ -133,12 +122,13 @@ impl Fc {
                 for b in bs {
                     if self.simple.contains_key(&b.attr) {
                         out.push((path.clone(), b.attr.clone()));
-                    } else if let Some(c) = self.complex.get(&b.attr) {
-                        if path.len() < 4 && !path.contains(&b.attr) {
-                            let mut p = path.clone();
-                            p.push(b.attr.clone());
-                            next.push((p, c.bindings.as_slice()));
-                        }
+                    } else if let Some(c) = self.complex.get(&b.attr)
+                        && path.len() < 4
+                        && !path.contains(&b.attr)
+                    {
+                        let mut p = path.clone();
+                        p.push(b.attr.clone());
+                        next.push((p, c.bindings.as_slice()));
                     }
                 }
             }

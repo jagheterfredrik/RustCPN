@@ -103,12 +103,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     for (z, n) in &stats.tiles_per_zoom {
         eprintln!("fetch: z{z}: {n} tiles");
     }
-    eprintln!(
-        "fetch: wrote {} ({:.1} kB) in {:.1} s",
-        out.display(),
-        stats.bytes as f64 / 1024.0,
-        t.elapsed().as_secs_f64()
-    );
+    eprintln!("fetch: wrote {} ({:.1} kB) in {:.1} s", out.display(), stats.bytes as f64 / 1024.0, t.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -246,8 +241,22 @@ mod tests {
                 &[("natural", "coastline")],
                 OsmGeom::Line(vec![[18.90, 59.36], [18.91, 59.36], [18.91, 59.37], [18.90, 59.37], [18.90, 59.36]]),
             ),
-            el(OsmType::Node, 3, &[("seamark:type", "buoy_cardinal"), ("seamark:buoy_cardinal:category", "south"), ("seamark:topmark:shape", "2 cones down")], OsmGeom::Point([18.85, 59.35])),
-            el(OsmType::Node, 4, &[("seamark:type", "light_major"), ("seamark:light:character", "Fl"), ("seamark:light:range", "15")], OsmGeom::Point([18.905, 59.365])),
+            el(
+                OsmType::Node,
+                3,
+                &[
+                    ("seamark:type", "buoy_cardinal"),
+                    ("seamark:buoy_cardinal:category", "south"),
+                    ("seamark:topmark:shape", "2 cones down"),
+                ],
+                OsmGeom::Point([18.85, 59.35]),
+            ),
+            el(
+                OsmType::Node,
+                4,
+                &[("seamark:type", "light_major"), ("seamark:light:character", "Fl"), ("seamark:light:range", "15")],
+                OsmGeom::Point([18.905, 59.365]),
+            ),
             el(OsmType::Node, 5, &[("seamark:type", "buoy_lateral")], OsmGeom::Point([10.0, 50.0])),
             el(OsmType::Node, 6, &[("seamark:type", "mystery")], OsmGeom::Point([18.85, 59.35])),
             el(OsmType::Way, 7, &[("seamark:type", "cable_submarine")], OsmGeom::Line(vec![[18.5, 59.35], [18.9, 59.35]])),

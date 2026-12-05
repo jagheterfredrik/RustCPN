@@ -13,10 +13,11 @@ anyhow = "1.0.104"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 egui = "0.31"
 egui-wgpu = "0.31"
-egui-winit = "0.31"
+# No `links` feature: the app opens no hyperlinks (it would pull in `webbrowser`).
+egui-winit = { version = "0.31", default-features = false, features = ["clipboard", "wayland", "x11"] }
 flate2 = "1.1.11"
 fontdue = "0.9.5"
-lyon = "1"
+lyon_tessellation = "1.0.23"
 mlua = { optional = true, version = "0.10", features = ["lua51", "vendored", "error-send"] }
 png = "0.18.1"
 pollster = "1.0.1"

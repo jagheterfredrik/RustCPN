@@ -25,9 +25,11 @@ pub struct BBox {
 
 impl BBox {
     pub fn parse(s: &str) -> anyhow::Result<BBox> {
-        let v: Vec<f64> = s.split(',').map(|p| p.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| {
-            anyhow::anyhow!("--bbox wants LON0,LAT0,LON1,LAT1 (west,south,east,north in degrees), got '{s}'")
-        })?;
+        let v: Vec<f64> = s
+            .split(',')
+            .map(|p| p.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| anyhow::anyhow!("--bbox wants LON0,LAT0,LON1,LAT1 (west,south,east,north in degrees), got '{s}'"))?;
         anyhow::ensure!(v.len() == 4, "--bbox wants four numbers LON0,LAT0,LON1,LAT1, got '{s}'");
         let b = BBox { west: v[0].min(v[2]), south: v[1].min(v[3]), east: v[0].max(v[2]), north: v[1].max(v[3]) };
         b.validate()?;
@@ -120,24 +122,13 @@ pub fn query(b: &BBox) -> String {
 /// element once.
 pub fn fetch(b: &BBox) -> anyhow::Result<Vec<Element>> {
     b.validate()?;
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout(Duration::from_secs(240))
-        .build();
+    let agent =
+        ureq::AgentBuilder::new().user_agent(USER_AGENT).timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(240)).build();
     let chunks = b.chunks();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (i, c) in chunks.iter().enumerate() {
-        eprintln!(
-            "fetch: request {}/{} for {:.4},{:.4},{:.4},{:.4}",
-            i + 1,
-            chunks.len(),
-            c.west,
-            c.south,
-            c.east,
-            c.north
-        );
+        eprintln!("fetch: request {}/{} for {:.4},{:.4},{:.4},{:.4}", i + 1, chunks.len(), c.west, c.south, c.east, c.north);
         let body = post_query(&agent, &query(c))?;
         let els = parse(&body)?;
         let before = out.len();
@@ -217,19 +208,13 @@ fn latlon(v: &serde_json::Value) -> Option<Pt> {
 }
 
 fn geometry(v: &serde_json::Value) -> Vec<Pt> {
-    v.get("geometry")
-        .and_then(|g| g.as_array())
-        .map(|a| a.iter().filter_map(latlon).collect())
-        .unwrap_or_default()
+    v.get("geometry").and_then(|g| g.as_array()).map(|a| a.iter().filter_map(latlon).collect()).unwrap_or_default()
 }
 
 /// Parses an Overpass JSON response (`out geom`).
 pub fn parse(body: &str) -> anyhow::Result<Vec<Element>> {
     let v: serde_json::Value = serde_json::from_str(body)?;
-    let arr = v
-        .get("elements")
-        .and_then(|e| e.as_array())
-        .ok_or_else(|| anyhow::anyhow!("Overpass response has no 'elements'"))?;
+    let arr = v.get("elements").and_then(|e| e.as_array()).ok_or_else(|| anyhow::anyhow!("Overpass response has no 'elements'"))?;
     let mut out = Vec::with_capacity(arr.len());
     for e in arr {
         let (Some(t), Some(id)) = (e.get("type").and_then(|t| t.as_str()), e.get("id").and_then(|i| i.as_i64())) else {

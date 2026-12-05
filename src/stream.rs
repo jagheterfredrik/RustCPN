@@ -23,6 +23,46 @@ struct Queue {
     busy: HashSet<Id>,
 }
 
+impl Queue {
+    /// Replaces the wanted list with `ids` (in their order), leaving out
+    /// blocks already resident.
+    fn set_want(&mut self, ids: &[Id], resident: impl Fn(&Id) -> bool) {
+        self.want.clear();
+        self.want.extend(ids.iter().filter(|id| !resident(id)));
+    }
+
+    /// Takes the most wanted block no worker is building yet and marks it
+    /// busy.
+    fn take_next(&mut self) -> Option<Id> {
+        let busy = &self.busy;
+        let i = self.want.iter().position(|id| !busy.contains(id))?;
+        let id = self.want.remove(i);
+        self.busy.insert(id);
+        Some(id)
+    }
+}
+
+/// The blocks to drop, in order, to get `bytes` within `budget`: least
+/// recently drawn first, never one drawn in frame `frame` (the latest).
+/// `resident` gives each block's id, the frame it was last drawn in and its
+/// size.
+fn victims(resident: impl Iterator<Item = (Id, u64, usize)>, frame: u64, mut bytes: usize, budget: usize) -> Vec<Id> {
+    let mut out = Vec::new();
+    if bytes <= budget {
+        return out;
+    }
+    let mut old: Vec<(u64, Id, usize)> = resident.filter(|r| r.1 < frame).map(|(id, f, b)| (f, id, b)).collect();
+    old.sort();
+    for (_, id, b) in old {
+        if bytes <= budget {
+            break;
+        }
+        bytes -= b;
+        out.push(id);
+    }
+    out
+}
+
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
@@ -63,8 +103,7 @@ impl Streamer {
     /// The blocks a frame is missing, most wanted first.
     pub fn want(&self, ids: &[Id]) {
         let mut q = self.shared.queue.lock().unwrap();
-        q.want.clear();
-        q.want.extend(ids.iter().filter(|id| !self.resident.contains_key(id)));
+        q.set_want(ids, |id| self.resident.contains_key(id));
         drop(q);
         self.shared.wake.notify_all();
     }
@@ -122,15 +161,8 @@ impl Streamer {
     /// Drops the least recently drawn blocks while over budget; never ones
     /// drawn in the latest frame.
     fn evict(&mut self, scene: &mut Scene, r: &mut Renderer) {
-        if self.bytes <= self.budget {
-            return;
-        }
-        let mut old: Vec<(u64, Id)> = self.resident.iter().filter(|(_, v)| v.1 < self.frame).map(|(k, v)| (v.1, *k)).collect();
-        old.sort();
-        for (_, id) in old {
-            if self.bytes <= self.budget {
-                break;
-            }
+        let drop = victims(self.resident.iter().map(|(k, v)| (*k, v.1, v.0.bytes)), self.frame, self.bytes, self.budget);
+        for id in drop {
             let (g, _) = self.resident.remove(&id).unwrap();
             r.free_block(&g);
             self.bytes -= g.bytes;
@@ -147,7 +179,6 @@ impl Streamer {
     pub fn stats(&self) -> (usize, usize) {
         (self.resident.len(), self.bytes)
     }
-
 }
 
 impl Drop for Streamer {
@@ -157,7 +188,13 @@ impl Drop for Streamer {
     }
 }
 
-fn worker(shared: &Shared, source: &TileSource, portrayal: &Portrayal, tx: &Sender<(Id, BlockGeo)>, waker: Option<&(dyn Fn() + Send + Sync)>) {
+fn worker(
+    shared: &Shared,
+    source: &TileSource,
+    portrayal: &Portrayal,
+    tx: &Sender<(Id, BlockGeo)>,
+    waker: Option<&(dyn Fn() + Send + Sync)>,
+) {
     loop {
         let id = {
             let mut q = shared.queue.lock().unwrap();
@@ -165,10 +202,7 @@ fn worker(shared: &Shared, source: &TileSource, portrayal: &Portrayal, tx: &Send
                 if shared.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let busy = &q.busy;
-                if let Some(i) = q.want.iter().position(|id| !busy.contains(id)) {
-                    let id = q.want.remove(i);
-                    q.busy.insert(id);
+                if let Some(id) = q.take_next() {
                     break id;
                 }
                 q = shared.wake.wait(q).unwrap();
@@ -181,5 +215,90 @@ fn worker(shared: &Shared, source: &TileSource, portrayal: &Portrayal, tx: &Send
         if let Some(w) = waker {
             w();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(want: &[Id]) -> Queue {
+        Queue { want: want.to_vec(), busy: HashSet::new() }
+    }
+
+    #[test]
+    fn set_want_keeps_caller_order_and_skips_resident() {
+        // The frame plan lists blocks most wanted first (in view, then
+        // nearby); the queue must not reorder them.
+        let mut q = queue(&[(9, 9)]);
+        let resident: HashSet<Id> = [(0, 2)].into();
+        q.set_want(&[(0, 3), (0, 2), (1, 0), (0, 1)], |id| resident.contains(id));
+        assert_eq!(q.want, vec![(0, 3), (1, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn set_want_replaces_previous_list() {
+        let mut q = queue(&[(5, 5), (6, 6)]);
+        q.set_want(&[], |_| false);
+        assert!(q.want.is_empty());
+    }
+
+    #[test]
+    fn take_next_hands_out_most_wanted_first() {
+        let mut q = queue(&[(0, 1), (0, 2), (0, 3)]);
+        assert_eq!(q.take_next(), Some((0, 1)));
+        assert_eq!(q.take_next(), Some((0, 2)));
+        assert_eq!(q.want, vec![(0, 3)]);
+        assert!(q.busy.contains(&(0, 1)) && q.busy.contains(&(0, 2)));
+    }
+
+    #[test]
+    fn take_next_skips_blocks_already_being_built() {
+        // A block a worker is building stays wanted by later frames until it
+        // arrives; a second worker must not build it again.
+        let mut q = queue(&[(0, 1), (0, 2)]);
+        q.busy.insert((0, 1));
+        assert_eq!(q.take_next(), Some((0, 2)));
+        assert_eq!(q.want, vec![(0, 1)]);
+        assert_eq!(q.take_next(), None);
+    }
+
+    #[test]
+    fn take_next_on_empty_queue() {
+        assert_eq!(queue(&[]).take_next(), None);
+    }
+
+    #[test]
+    fn no_victims_within_budget() {
+        let r = [((0, 0), 1, 100), ((0, 1), 2, 100)];
+        assert!(victims(r.into_iter(), 5, 200, 200).is_empty());
+    }
+
+    #[test]
+    fn victims_are_least_recently_drawn_first_until_within_budget() {
+        // 400 bytes resident, budget 250: dropping the two oldest (frames 1
+        // and 2) frees 200 and gets to 200.
+        let r = [((0, 0), 3, 100), ((0, 1), 1, 100), ((0, 2), 4, 100), ((0, 3), 2, 100)];
+        assert_eq!(victims(r.into_iter(), 5, 400, 250), vec![(0, 1), (0, 3)]);
+    }
+
+    #[test]
+    fn victims_stop_as_soon_as_within_budget() {
+        // One large old block is enough.
+        let r = [((0, 0), 1, 500), ((0, 1), 2, 100), ((0, 2), 3, 100)];
+        assert_eq!(victims(r.into_iter(), 9, 700, 300), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn victims_never_include_blocks_drawn_in_latest_frame() {
+        // Even when that leaves the total over budget.
+        let r = [((0, 0), 7, 300), ((0, 1), 7, 300), ((0, 2), 6, 100)];
+        assert_eq!(victims(r.into_iter(), 7, 700, 100), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn victims_tie_break_is_deterministic() {
+        let r = [((1, 0), 1, 10), ((0, 5), 1, 10), ((0, 2), 1, 10)];
+        assert_eq!(victims(r.into_iter(), 2, 30, 0), vec![(0, 2), (0, 5), (1, 0)]);
     }
 }

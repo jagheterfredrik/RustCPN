@@ -7,16 +7,37 @@ pub enum LineRef {
     Named(String),
     /// An inline `_simple_` style: dash (start, length) pairs, repeat
     /// interval, width and colour token.
-    Simple { dashes: Vec<(f32, f32)>, interval: f32, width: f32, color: String },
+    Simple {
+        dashes: Vec<(f32, f32)>,
+        interval: f32,
+        width: f32,
+        color: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prim {
-    Point { symbol: String, rotation: f32, scale: f32, offset: [f32; 2] },
+    /// `geo`: the rotation is from true north (GeographicCRS), not the screen.
+    Point {
+        symbol: String,
+        rotation: f32,
+        geo: bool,
+        scale: f32,
+        offset: [f32; 2],
+    },
     Line(LineRef),
-    Fill { token: String, transparency: f32 },
+    Fill {
+        token: String,
+        transparency: f32,
+    },
     Pattern(String),
-    Text { text: String, offset: [f32; 2], color: String, size: f32, align: [f32; 2] },
+    Text {
+        text: String,
+        offset: [f32; 2],
+        color: String,
+        size: f32,
+        align: [f32; 2],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +91,7 @@ pub fn parse(s: &str) -> Vec<Item> {
     let mut scale_min = None;
     let mut offset = [0.0f32; 2];
     let mut rotation = 0.0f32;
+    let mut geo = false;
     let mut scale = 1.0f32;
     let mut font_color = "CHBLK".to_string();
     let mut font_size = 10.0f32;
@@ -96,6 +118,7 @@ pub fn parse(s: &str) -> Vec<Item> {
             }
             "Rotation" => {
                 rotation = p.rsplit(',').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+                geo = p.contains("GeographicCRS");
             }
             "ScaleFactor" => scale = p.trim().parse().unwrap_or(1.0),
             "FontColor" => font_color = p.split(',').next().unwrap_or("CHBLK").trim().to_string(),
@@ -133,7 +156,7 @@ pub fn parse(s: &str) -> Vec<Item> {
             }
             _ if augmented && key.ends_with("Instruction") => {}
             "PointInstruction" => {
-                out.push(item(Prim::Point { symbol: p.trim().to_string(), rotation, scale, offset }));
+                out.push(item(Prim::Point { symbol: p.trim().to_string(), rotation, geo, scale, offset }));
             }
             "LineInstruction" | "LineInstructionUnsuppressed" => {
                 let name = p.split(',').next().unwrap_or("").trim();

@@ -230,11 +230,7 @@ pub fn land_polygons(ways: &[Vec<Pt>], bbox: &Rect) -> Vec<Polygon> {
         // No coastline crosses the box: it is land only if it lies inside
         // a closed counter-clockwise ring that surrounds it.
         let c = bbox.center();
-        let winding: i32 = outside
-            .iter()
-            .filter(|r| point_in_ring(c, r))
-            .map(|r| if signed_area(r) > 0.0 { 1 } else { -1 })
-            .sum();
+        let winding: i32 = outside.iter().filter(|r| point_in_ring(c, r)).map(|r| if signed_area(r) > 0.0 { 1 } else { -1 }).sum();
         if winding > 0 {
             exteriors.push(vec![[bbox.x0, bbox.y0], [bbox.x1, bbox.y0], [bbox.x1, bbox.y1], [bbox.x0, bbox.y1]]);
         }

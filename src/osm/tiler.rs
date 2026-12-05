@@ -23,9 +23,7 @@ fn project(g: &Geom) -> WGeom {
     match g {
         Geom::Point(p) => WGeom::Point(m(p)),
         Geom::Lines(ls) => WGeom::Lines(ls.iter().map(|l| l.iter().map(m).collect()).collect()),
-        Geom::Polygons(ps) => {
-            WGeom::Polygons(ps.iter().map(|p| p.iter().map(|r| r.iter().map(m).collect()).collect()).collect())
-        }
+        Geom::Polygons(ps) => WGeom::Polygons(ps.iter().map(|p| p.iter().map(|r| r.iter().map(m).collect()).collect()).collect()),
     }
 }
 
@@ -183,10 +181,10 @@ pub fn make_tiles(features: &[Feature], zooms: &[u8], overview_zoom: u8) -> BTre
     for f in features {
         let wg = project(&f.geom);
         // Drop polygon rings that project to nothing.
-        if let WGeom::Polygons(ps) = &wg {
-            if ps.iter().all(|p| signed_area(&p[0]) == 0.0) {
-                continue;
-            }
+        if let WGeom::Polygons(ps) = &wg
+            && ps.iter().all(|p| signed_area(&p[0]) == 0.0)
+        {
+            continue;
         }
         for &z in zooms {
             if z == overview_zoom && !f.overview {
@@ -206,9 +204,9 @@ pub fn make_tiles(features: &[Feature], zooms: &[u8], overview_zoom: u8) -> BTre
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::geom::inv_mercator;
     use super::super::s57map::Val;
+    use super::*;
     use crate::mvt::{self, GeomType};
 
     fn tile_corner(z: u8, x: u32, y: u32, fx: f64, fy: f64) -> Pt {
@@ -230,13 +228,7 @@ mod tests {
         if signed_area(&ring) < 0.0 {
             ring.reverse();
         }
-        let f = Feature {
-            layer: "LNDARE_POLYGON".into(),
-            id: 1234,
-            geom: Geom::Polygons(vec![vec![ring]]),
-            attrs: vec![],
-            overview: true,
-        };
+        let f = Feature { layer: "LNDARE_POLYGON".into(), id: 1234, geom: Geom::Polygons(vec![vec![ring]]), attrs: vec![], overview: true };
         let buoy = Feature {
             layer: "BOYLAT".into(),
             id: 99,
@@ -290,7 +282,8 @@ mod tests {
         if signed_area(&hole) > 0.0 {
             hole.reverse();
         }
-        let f = Feature { layer: "LNDARE_POLYGON".into(), id: 1, geom: Geom::Polygons(vec![vec![ext, hole]]), attrs: vec![], overview: false };
+        let f =
+            Feature { layer: "LNDARE_POLYGON".into(), id: 1, geom: Geom::Polygons(vec![vec![ext, hole]]), attrs: vec![], overview: false };
         let tiles = make_tiles(&[f], &[14], 10);
         assert_eq!(tiles.len(), 1);
         let layers = mvt::decode_tile(tiles.values().next().unwrap()).unwrap();

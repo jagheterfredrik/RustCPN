@@ -39,11 +39,7 @@ pub fn parse_pos(s: &str) -> Option<(f64, f64)> {
             '-' if num.is_empty() => num.push(c),
             // A comma between digits is a decimal comma only if no '.' was seen
             // and it isn't followed by a space ("59,35 18,72").
-            ',' if !num.is_empty()
-                && !num.contains('.')
-                && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
-                && s.contains(' ') =>
-            {
+            ',' if !num.is_empty() && !num.contains('.') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()) && s.contains(' ') => {
                 num.push('.')
             }
             'N' | 'S' | 'E' | 'W' | 'n' | 's' | 'e' | 'w' | 'Ö' | 'ö' | 'V' | 'v' => {
@@ -92,7 +88,7 @@ pub fn parse_pos(s: &str) -> Option<(f64, f64)> {
     if !has_hemi {
         // No letters: split the numbers evenly (1+1, 2+2 or 3+3 parts).
         let nums: Vec<f64> = coords.into_iter().flat_map(|c| c.0).collect();
-        if nums.len() % 2 != 0 || nums.is_empty() || nums.len() > 6 {
+        if !nums.len().is_multiple_of(2) || nums.is_empty() || nums.len() > 6 {
             return None;
         }
         let h = nums.len() / 2;

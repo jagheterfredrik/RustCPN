@@ -49,7 +49,7 @@ fn parse_symbol(svg: &str, css: &str) -> Option<Symbol> {
     let vb: Vec<f32> = {
         let i = svg.find("viewBox=\"")? + 9;
         let j = svg[i..].find('"')? + i;
-        svg[i..j].split(|c: char| c == ' ' || c == ',').filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect()
+        svg[i..j].split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect()
     };
     if vb.len() != 4 || vb[2] <= 0.0 || vb[3] <= 0.0 {
         return None;
@@ -106,10 +106,10 @@ impl Sheets {
             let css = cat.css.get(theme).or_else(|| cat.css.get("Day")).cloned().unwrap_or_default();
             let mut syms = HashMap::new();
             for (name, path) in &cat.symbols {
-                if let Ok(svg) = std::fs::read_to_string(path) {
-                    if let Some(s) = parse_symbol(&svg, &css) {
-                        syms.insert(name.clone(), s);
-                    }
+                if let Ok(svg) = std::fs::read_to_string(path)
+                    && let Some(s) = parse_symbol(&svg, &css)
+                {
+                    syms.insert(name.clone(), s);
                 }
             }
             let colors = cat.palettes.get(theme).or_else(|| cat.palettes.get("Day")).cloned().unwrap_or_default();
@@ -209,8 +209,7 @@ impl Sheets {
                         if let Some(pen) = &p.pen {
                             let rgb = colors.get(&pen.color).copied().unwrap_or([0, 0, 0]);
                             let th = (pen.width * ppm).max(1.0);
-                            let spans: Vec<(f32, f32)> =
-                                if p.dashes.is_empty() { vec![(0.0, e[0])] } else { p.dashes.clone() };
+                            let spans: Vec<(f32, f32)> = if p.dashes.is_empty() { vec![(0.0, e[0])] } else { p.dashes.clone() };
                             for (start, len) in spans {
                                 if let Some(r) = tiny_skia::Rect::from_xywh(start * ppm, yc - th / 2.0, (len * ppm).max(1.0), th) {
                                     cell.fill_rect(r, &paint(rgb), Transform::identity(), None);

@@ -61,14 +61,12 @@ pub fn level_order(scene: &Scene, zoom: f64) -> Vec<usize> {
     let mut order: Vec<usize> = (0..scene.levels.len()).collect();
     order.sort_by(|&a, &b| {
         let (za, zb) = (scene.levels[a].zoom as f64, scene.levels[b].zoom as f64);
-        usable(b)
-            .cmp(&usable(a))
-            .then_with(|| match usable(a) {
-                // Both usable: more detail first.
-                true => zb.partial_cmp(&za).unwrap(),
-                // Neither: closest first, then more detail.
-                false => (za - zoom).abs().partial_cmp(&(zb - zoom).abs()).unwrap().then(zb.partial_cmp(&za).unwrap()),
-            })
+        usable(b).cmp(&usable(a)).then_with(|| match usable(a) {
+            // Both usable: more detail first.
+            true => zb.partial_cmp(&za).unwrap(),
+            // Neither: closest first, then more detail.
+            false => (za - zoom).abs().partial_cmp(&(zb - zoom).abs()).unwrap().then(zb.partial_cmp(&za).unwrap()),
+        })
     });
     order
 }
@@ -80,8 +78,7 @@ impl Lod {
         for (rank, &li) in order.iter().enumerate() {
             let better = &order[..rank];
             for (bi, b) in scene.levels[li].blocks.iter().enumerate() {
-                skip[li][bi] = !better.is_empty()
-                    && b.tiles.iter().all(|&t| better.iter().any(|&o| scene.covered(li, t, o)));
+                skip[li][bi] = !better.is_empty() && b.tiles.iter().all(|&t| better.iter().any(|&o| scene.covered(li, t, o)));
                 if skip[li][bi] {
                     for &o in better {
                         for (oi, ob) in scene.levels[o].blocks.iter().enumerate() {
@@ -106,7 +103,15 @@ impl Lod {
         let best_zoom = self.order.first().map_or(0, |&li| scene.levels[li].zoom);
         for (rank, &li) in self.order.iter().enumerate() {
             let last = rank + 1 == self.order.len();
-            let mut p = Pass { fills: Vec::new(), pat_fills: Vec::new(), pat_lines: Vec::new(), lines: Vec::new(), symbols: Vec::new(), sprites: Vec::new(), cover: Vec::new() };
+            let mut p = Pass {
+                fills: Vec::new(),
+                pat_fills: Vec::new(),
+                pat_lines: Vec::new(),
+                lines: Vec::new(),
+                symbols: Vec::new(),
+                sprites: Vec::new(),
+                cover: Vec::new(),
+            };
             for (bi, b) in scene.levels[li].blocks.iter().enumerate() {
                 // A covered block stands in while the better blocks over it
                 // load, but only a coarser one: a finer one is no quicker.
@@ -117,7 +122,11 @@ impl Lod {
                 }
                 if !b.resident {
                     // Coarser stand-ins first: few tiles, quick to build.
-                    if rank == 0 { needed.push((li, bi)) } else { stand_ins.push((li, bi)) }
+                    if rank == 0 {
+                        needed.push((li, bi))
+                    } else {
+                        stand_ins.push((li, bi))
+                    }
                     continue;
                 }
                 drawn.push((li, bi));

@@ -25,6 +25,8 @@ pub struct GpuGlyph {
     pub uv: [f32; 4],
     pub color: u32,
     pub halo: u32,
+    /// Rotation about the anchor, radians clockwise (labels along lines).
+    pub angle: f32,
 }
 
 struct GlyphInfo {
@@ -87,7 +89,8 @@ fn load_font() -> anyhow::Result<fontdue::Font> {
     // Last resort: the font egui ships.
     eprintln!("text: no system font found; using egui's");
     let fonts = egui::FontDefinitions::default();
-    let data = fonts.font_data.values().find(|d| load(&d.font, d.index).is_some()).ok_or_else(|| anyhow::anyhow!("no usable font found"))?;
+    let data =
+        fonts.font_data.values().find(|d| load(&d.font, d.index).is_some()).ok_or_else(|| anyhow::anyhow!("no usable font found"))?;
     load(&data.font, data.index).ok_or_else(|| anyhow::anyhow!("no usable font found"))
 }
 
@@ -194,6 +197,10 @@ pub struct LaidOut {
     pub min_zoom: f32,
     /// Collision box relative to the anchor, logical px: x0, y0, x1, y1.
     pub bbox: [f32; 4],
+    /// Along a line: its angle (radians clockwise, on a north-up chart) and
+    /// the box before turning.
+    pub angle: f32,
+    pub flat: [f32; 4],
     pub glyphs: std::ops::Range<usize>,
     pub level: u8,
 }
@@ -231,6 +238,7 @@ pub fn layout(labels: &[Label], atlas: &Atlas) -> Labels {
                         ],
                         color: l.color,
                         halo: HALO,
+                        angle: l.angle,
                     });
                 }
                 top = top.min(-size * 0.72 + dy);
@@ -250,15 +258,13 @@ pub fn layout(labels: &[Label], atlas: &Atlas) -> Labels {
             g.offset[1] += dy;
         }
         let m = 1.0 * dpr;
+        let flat = [(dx - m) / dpr, (top + dy - m) / dpr, (dx + pen + m) / dpr, (bottom + dy + m) / dpr];
         items.push(LaidOut {
             anchor: l.pos,
             min_zoom: l.min_zoom,
-            bbox: [
-                (dx - m) / dpr,
-                (top + dy - m) / dpr,
-                (dx + pen + m) / dpr,
-                (bottom + dy + m) / dpr,
-            ],
+            bbox: if l.angle != 0.0 { turned_box(flat, l.angle) } else { flat },
+            angle: l.angle,
+            flat,
             glyphs: start..glyphs.len(),
             level: l.level,
         });
@@ -266,13 +272,45 @@ pub fn layout(labels: &[Label], atlas: &Atlas) -> Labels {
     Labels { items, glyphs }
 }
 
+/// The bounds of box `b` turned by `angle` about its origin, for collisions.
+fn turned_box(b: [f32; 4], angle: f32) -> [f32; 4] {
+    let (sn, cs) = angle.sin_cos();
+    let corners = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]];
+    let r = corners.map(|c| [c[0] * cs - c[1] * sn, c[0] * sn + c[1] * cs]);
+    [
+        r.iter().map(|p| p[0]).fold(f32::MAX, f32::min),
+        r.iter().map(|p| p[1]).fold(f32::MAX, f32::min),
+        r.iter().map(|p| p[0]).fold(f32::MIN, f32::max),
+        r.iter().map(|p| p[1]).fold(f32::MIN, f32::max),
+    ]
+}
+
+/// A line label's angle on a chart turned by `rot` (radians, bearing at
+/// the top): it follows its line, turned half round where it would read
+/// upside down (line labels are centred on their anchor, so that keeps
+/// them in place).
+pub fn upright(angle: f32, rot: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let a = (angle - rot + PI).rem_euclid(TAU) - PI;
+    if a > PI / 2.0 + 1e-4 {
+        a - PI
+    } else if a < -PI / 2.0 - 1e-4 {
+        a + PI
+    } else {
+        a
+    }
+}
+
 /// Greedy label placement in priority order using a coarse screen grid.
+/// `rot`: the chart's rotation (radians): labels stay upright, those along
+/// lines keep following them.
 pub fn declutter(
     labels: &Labels,
     out: &mut Vec<GpuGlyph>,
     project: impl Fn([f32; 2]) -> [f32; 2],
     viewport: [f32; 2],
     zoom: f32,
+    rot: f32,
     // Whether a label's level is the one being drawn at its position.
     shown: impl Fn(u8, [f32; 2]) -> bool,
 ) {
@@ -286,7 +324,10 @@ pub fn declutter(
             continue;
         }
         let s = project(l.anchor);
-        let b = [s[0] + l.bbox[0], s[1] + l.bbox[1], s[0] + l.bbox[2], s[1] + l.bbox[3]];
+        let turned = l.angle != 0.0 && rot != 0.0;
+        let angle = if turned { upright(l.angle, rot) } else { l.angle };
+        let bb = if turned { turned_box(l.flat, angle) } else { l.bbox };
+        let b = [s[0] + bb[0], s[1] + bb[1], s[0] + bb[2], s[1] + bb[3]];
         if b[2] < 0.0 || b[3] < 0.0 || b[0] > viewport[0] || b[1] > viewport[1] {
             continue;
         }
@@ -311,6 +352,141 @@ pub fn declutter(
                 grid[cy * gw + cx].push(b);
             }
         }
+        let from = out.len();
         out.extend_from_slice(&labels.glyphs[l.glyphs.clone()]);
+        if turned {
+            // Exactly 0 would mean "not along a line" to the shader.
+            out[from..].iter_mut().for_each(|g| g.angle = if angle == 0.0 { 1e-6 } else { angle });
+        }
+    }
+}
+
+/// Icon declutter: places sprites greedily, most important first, and hides
+/// those whose box overlaps one already placed. Sprites of priority 0
+/// (marks, lights, dangers) are always shown. Sprites at the very same
+/// point belong to one symbol (beacon, topmark, light flare) and are shown
+/// or hidden together.
+pub struct IconPlacer {
+    /// Sprite indices in the order they claim space.
+    rank: Vec<u32>,
+    /// Per sprite: 1 shown, 0 hidden.
+    pub vis: Vec<f32>,
+    in_view: Vec<bool>,
+}
+
+impl IconPlacer {
+    pub fn new(prio: &[u8]) -> Self {
+        let mut rank: Vec<u32> = (0..prio.len() as u32).collect();
+        rank.sort_by_key(|&i| prio[i as usize]);
+        IconPlacer { rank, vis: vec![1.0; prio.len()], in_view: vec![false; prio.len()] }
+    }
+
+    /// Recomputes `vis` for the sprites in `ranges` (those drawn), at
+    /// `zoom` with `project` giving logical px.
+    pub fn place(
+        &mut self,
+        sprites: &[crate::scene::GpuSprite],
+        prio: &[u8],
+        ranges: &[std::ops::Range<u32>],
+        project: impl Fn([f32; 2]) -> [f32; 2],
+        viewport: [f32; 2],
+        zoom: f32,
+    ) {
+        const CELL: f32 = 48.0;
+        // Boxes may overlap this much (fraction of each side) before an
+        // icon gives way: symbols have transparent margins.
+        const SHRINK: f32 = 0.7;
+        self.in_view.iter_mut().for_each(|v| *v = false);
+        for r in ranges {
+            for i in r.clone() {
+                self.in_view[i as usize] = true;
+            }
+        }
+        self.vis.iter_mut().for_each(|v| *v = 1.0);
+        let scale = |s: [f32; 3]| {
+            if zoom <= 12.0 {
+                s[0]
+            } else if zoom <= 15.0 {
+                s[0] + (s[1] - s[0]) * (zoom - 12.0) / 3.0
+            } else if zoom <= 17.0 {
+                s[1] + (s[2] - s[1]) * (zoom - 15.0) / 2.0
+            } else {
+                s[2]
+            }
+        };
+        let gw = (viewport[0] / CELL).ceil() as usize + 1;
+        let gh = (viewport[1] / CELL).ceil() as usize + 1;
+        let mut grid: Vec<Vec<[f32; 4]>> = vec![Vec::new(); gw * gh];
+        let mut same: std::collections::HashMap<[u32; 2], bool> = std::collections::HashMap::new();
+        for &i in &self.rank {
+            let i = i as usize;
+            if !self.in_view[i] {
+                continue;
+            }
+            let s = &sprites[i];
+            if zoom < s.zoom_range[0] || zoom >= s.zoom_range[1] {
+                continue;
+            }
+            let c = project(s.pos);
+            let k = scale(s.scale) * SHRINK * 0.5;
+            let (hw, hh) = (s.size_day[0] * k, s.size_day[1] * k);
+            let b = [c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh];
+            if b[2] < 0.0 || b[3] < 0.0 || b[0] > viewport[0] || b[1] > viewport[1] {
+                continue;
+            }
+            let cells = (
+                (b[0].max(0.0) / CELL) as usize,
+                (b[1].max(0.0) / CELL) as usize,
+                ((b[2] / CELL) as usize).min(gw - 1),
+                ((b[3] / CELL) as usize).min(gh - 1),
+            );
+            let key = [s.pos[0].to_bits(), s.pos[1].to_bits()];
+            let show = match same.get(&key) {
+                Some(&d) => d || prio[i] == 0,
+                None => {
+                    prio[i] == 0
+                        || !(cells.1..=cells.3).any(|cy| {
+                            (cells.0..=cells.2)
+                                .any(|cx| grid[cy * gw + cx].iter().any(|o| b[0] < o[2] && b[2] > o[0] && b[1] < o[3] && b[3] > o[1]))
+                        })
+                }
+            };
+            same.entry(key).or_insert(show);
+            if show {
+                for cy in cells.1..=cells.3 {
+                    for cx in cells.0..=cells.2 {
+                        grid[cy * gw + cx].push(b);
+                    }
+                }
+            } else {
+                self.vis[i] = 0.0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upright;
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn line_labels_follow_the_turned_chart_and_stay_readable() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        // North up: unchanged.
+        assert!(close(upright(0.3, 0.0), 0.3));
+        // An east-west line on a chart turned 90° runs up the screen.
+        assert!(close(upright(0.0, FRAC_PI_2).abs(), FRAC_PI_2));
+        // Turned half round: flipped back to read left to right.
+        assert!(close(upright(0.3, PI), 0.3));
+        for rot in [0.1f32, 1.0, 2.0, 3.0, 4.0, 5.5] {
+            for a in [-1.5f32, -0.7, 0.0, 0.4, 1.5] {
+                let u = upright(a, rot);
+                assert!(u.abs() <= FRAC_PI_2 + 1e-3, "{a} {rot} -> {u}");
+                // Along the same line (mod a half turn).
+                let d = (u - (a - rot)).rem_euclid(PI);
+                assert!(d < 1e-4 || PI - d < 1e-4, "{a} {rot} -> {u}");
+            }
+        }
     }
 }

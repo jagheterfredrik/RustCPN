@@ -22,6 +22,8 @@ pub struct Icon {
 
 pub struct SpriteIndex {
     pub icons: HashMap<String, Icon>,
+    /// Hash of the sheets' indexes and image sizes (`scene::fingerprint`).
+    pub fingerprint: u64,
 }
 
 fn read_index(path: &Path) -> anyhow::Result<(HashMap<String, [f32; 4]>, f32)> {
@@ -51,9 +53,13 @@ impl SpriteIndex {
         };
         let (day, rd, sd) = sheet("light")?;
         let (night, rn, sn) = sheet("night")?;
-        let uv = |r: [f32; 4], s: (u32, u32)| {
-            [r[0] / s.0 as f32, r[1] / s.1 as f32, (r[0] + r[2]) / s.0 as f32, (r[1] + r[3]) / s.1 as f32]
-        };
+        let mut stamp = Vec::new();
+        for theme in ["light", "night"] {
+            stamp.extend(std::fs::read(dir.join(theme).join("sprite@2x.json"))?);
+        }
+        stamp.extend(format!("{sd:?} {sn:?}").bytes());
+        let uv =
+            |r: [f32; 4], s: (u32, u32)| [r[0] / s.0 as f32, r[1] / s.1 as f32, (r[0] + r[2]) / s.0 as f32, (r[1] + r[3]) / s.1 as f32];
         let mut icons = HashMap::new();
         for (name, r) in &day {
             // Fall back to the day icon's size with an empty rect when the
@@ -62,12 +68,9 @@ impl SpriteIndex {
                 Some(n) => (uv(*n, sn), [n[2] / rn, n[3] / rn]),
                 None => ([0.0; 4], [r[2] / rd, r[3] / rd]),
             };
-            icons.insert(
-                name.clone(),
-                Icon { uv_day: uv(*r, sd), uv_night: uvn, size_day: [r[2] / rd, r[3] / rd], size_night: szn },
-            );
+            icons.insert(name.clone(), Icon { uv_day: uv(*r, sd), uv_night: uvn, size_day: [r[2] / rd, r[3] / rd], size_night: szn });
         }
-        Ok(Self { icons })
+        Ok(Self { icons, fingerprint: crate::scene::fingerprint(&stamp) })
     }
 }
 

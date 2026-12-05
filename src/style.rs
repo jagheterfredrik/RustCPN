@@ -40,34 +40,34 @@ pub const PALETTE_LEN: usize = 256;
 type Hsla = (f32, f32, f32, f32);
 
 const DAY: [Hsla; 28] = [
-    (210.0, 30.0, 90.0, 1.0),  // BG (no data)
-    (60.0, 100.0, 86.0, 1.0),  // LAND
-    (60.0, 50.0, 78.0, 1.0),   // BUILTUP
-    (60.0, 1.0, 62.0, 1.0),    // BUILDING
-    (120.0, 40.0, 61.0, 1.0),  // DEPDRY
-    (210.0, 100.0, 80.0, 1.0), // DEP0
-    (210.0, 100.0, 93.0, 1.0), // DEP3
-    (210.0, 100.0, 100.0, 1.0),// DEP6
-    (60.0, 35.0, 46.0, 1.0),   // COAST
-    (210.0, 60.0, 55.0, 1.0),  // DEPCNT_SH
-    (210.0, 30.0, 60.0, 1.0),  // DEPCNT_DP
-    (60.0, 1.0, 45.0, 1.0),    // GREY
-    (336.0, 91.0, 60.0, 1.0),  // MAGENTA
-    (120.0, 100.0, 30.0, 1.0), // GREEN
-    (0.0, 100.0, 48.0, 1.0),   // RED
-    (55.0, 100.0, 48.0, 1.0),  // YELLOW
-    (0.0, 0.0, 8.0, 1.0),      // BLACK
-    (0.0, 0.0, 100.0, 1.0),    // WHITE
-    (60.0, 35.0, 70.0, 1.0),   // ROAD
-    (300.0, 50.0, 45.0, 1.0),  // CABLE
-    (210.0, 15.0, 52.0, 1.0),  // SOUNDING (deep)
-    (0.0, 0.0, 0.0, 0.18),     // RAY
-    (0.0, 0.0, 100.0, 0.85),   // HALO
-    (0.0, 0.0, 80.0, 1.0),     // UNSURV
-    (0.0, 0.0, 10.0, 1.0),     // TEXT
-    (215.0, 70.0, 35.0, 1.0),  // WATERTEXT
-    (336.0, 91.0, 65.0, 0.15), // MAGENTA_T
-    (210.0, 20.0, 30.0, 1.0),  // SOUNDING_SH (shallow, dark slate)
+    (210.0, 30.0, 90.0, 1.0),   // BG (no data)
+    (60.0, 100.0, 86.0, 1.0),   // LAND
+    (60.0, 50.0, 78.0, 1.0),    // BUILTUP
+    (60.0, 1.0, 62.0, 1.0),     // BUILDING
+    (120.0, 40.0, 61.0, 1.0),   // DEPDRY
+    (210.0, 100.0, 80.0, 1.0),  // DEP0
+    (210.0, 100.0, 93.0, 1.0),  // DEP3
+    (210.0, 100.0, 100.0, 1.0), // DEP6
+    (60.0, 35.0, 46.0, 1.0),    // COAST
+    (210.0, 60.0, 55.0, 1.0),   // DEPCNT_SH
+    (210.0, 30.0, 60.0, 1.0),   // DEPCNT_DP
+    (60.0, 1.0, 45.0, 1.0),     // GREY
+    (336.0, 91.0, 60.0, 1.0),   // MAGENTA
+    (120.0, 100.0, 30.0, 1.0),  // GREEN
+    (0.0, 100.0, 48.0, 1.0),    // RED
+    (55.0, 100.0, 48.0, 1.0),   // YELLOW
+    (0.0, 0.0, 8.0, 1.0),       // BLACK
+    (0.0, 0.0, 100.0, 1.0),     // WHITE
+    (60.0, 35.0, 70.0, 1.0),    // ROAD
+    (300.0, 50.0, 45.0, 1.0),   // CABLE
+    (210.0, 15.0, 52.0, 1.0),   // SOUNDING (deep)
+    (0.0, 0.0, 0.0, 0.18),      // RAY
+    (0.0, 0.0, 100.0, 0.85),    // HALO
+    (0.0, 0.0, 80.0, 1.0),      // UNSURV
+    (0.0, 0.0, 10.0, 1.0),      // TEXT
+    (215.0, 70.0, 35.0, 1.0),   // WATERTEXT
+    (336.0, 91.0, 65.0, 0.15),  // MAGENTA_T
+    (210.0, 20.0, 30.0, 1.0),   // SOUNDING_SH (shallow, dark slate)
 ];
 
 const NIGHT: [Hsla; 28] = [
@@ -159,10 +159,24 @@ pub struct TextRun {
 }
 
 pub enum Draw {
-    Fill { prio: u16, color: u32 },
+    Fill {
+        prio: u16,
+        color: u32,
+    },
     /// Width in screen pixels.
-    Stroke { prio: u16, color: u32, width: f32, dash: Dash },
-    Symbol { shape: Shape, fill: u32, stroke: u32, size: f32, min_zoom: f32 },
+    Stroke {
+        prio: u16,
+        color: u32,
+        width: f32,
+        dash: Dash,
+    },
+    Symbol {
+        shape: Shape,
+        fill: u32,
+        stroke: u32,
+        size: f32,
+        min_zoom: f32,
+    },
     Label {
         runs: Vec<TextRun>,
         color: u32,
@@ -185,6 +199,11 @@ fn colour_token(code: i64) -> u32 {
     }
 }
 
+/// "10" for 10.0, "1.5" for 1.5.
+fn fmt_m(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{:.1}", v) }
+}
+
 fn run(text: impl Into<String>, size: f32) -> TextRun {
     TextRun { text: text.into(), size, dy: 0.0 }
 }
@@ -194,10 +213,7 @@ fn sounding_runs(v: f64) -> Vec<TextRun> {
     if v < 31.0 && (v.fract() * 10.0).round() as i64 % 10 != 0 {
         let whole = v.trunc() as i64;
         let dec = ((v - v.trunc()) * 10.0).round() as i64;
-        vec![
-            run(whole.to_string(), 12.0),
-            TextRun { text: dec.to_string(), size: 9.0, dy: 3.0 },
-        ]
+        vec![run(whole.to_string(), 12.0), TextRun { text: dec.to_string(), size: 9.0, dy: 3.0 }]
     } else {
         vec![run(format!("{}", v.round() as i64), 12.0)]
     }
@@ -259,21 +275,58 @@ pub fn style(layer: &str, f: &Feature) -> Vec<Draw> {
                 (DEPCNT_DP, Dash::Solid)
             };
             d.push(stroke(30, c, 0.9, dash));
+            // The depth, written along the contour.
+            if v > 0.0 {
+                d.push(Label { runs: vec![run(fmt_m(v), 10.0)], color: c, prio: 70, min_zoom: 14.5, offset: [0.0, 0.0] });
+            }
         }
         "ROADWY" => d.push(stroke(35, ROAD, 1.5, Dash::Solid)),
         "RAILWY" => d.push(stroke(36, GREY, 1.0, Dash::Long)),
         "COALNE" => d.push(stroke(40, COAST, 1.2, Dash::Solid)),
         "SLCONS" => d.push(stroke(41, GREY, 1.6, Dash::Solid)),
         "CBLSUB" | "PIPSOL" => d.push(stroke(50, CABLE, 1.0, Dash::Long)),
-        "CBLOHD" => d.push(stroke(51, GREY, 1.0, Dash::Long)),
+        "CBLOHD" => {
+            d.push(stroke(51, GREY, 1.0, Dash::Long));
+            // Overhead clearance along the cable: a hazard to masts.
+            if let (true, Some(v)) = (line, f.num("VERCLR")) {
+                d.push(Label {
+                    runs: vec![run(format!("{} m", fmt_m(v)), 11.0)],
+                    color: MAGENTA,
+                    prio: 15,
+                    min_zoom: 13.0,
+                    offset: [0.0, 0.0],
+                });
+            }
+        }
         "BRIDGE" if line => {
             d.push(stroke(55, COAST, 6.0, Dash::Solid));
             d.push(stroke(56, LAND, 4.0, Dash::Solid));
         }
-        "NAVLNE" | "TWRTPT_LINE" => d.push(stroke(60, GREY, 1.0, Dash::Dashed)),
+        "NAVLNE" | "TWRTPT_LINE" => {
+            d.push(stroke(60, GREY, 1.0, Dash::Dashed));
+            if let (true, Some(o)) = (line && layer == "NAVLNE", f.num("ORIENT")) {
+                d.push(Label {
+                    runs: vec![run(format!("{}°", fmt_m(o)), 11.0)],
+                    color: BLACK,
+                    prio: 35,
+                    min_zoom: 13.5,
+                    offset: [0.0, 0.0],
+                });
+            }
+        }
         "RECTRC" => {
             let dash = if f.num("CATTRK") == Some(2.0) { Dash::Dashed } else { Dash::Solid };
             d.push(stroke(60, GREY, 1.0, dash));
+            // The track's bearing along it.
+            if let (true, Some(o)) = (line, f.num("ORIENT")) {
+                d.push(Label {
+                    runs: vec![run(format!("{}°", fmt_m(o)), 11.0)],
+                    color: BLACK,
+                    prio: 35,
+                    min_zoom: 13.5,
+                    offset: [0.0, 0.0],
+                });
+            }
         }
         "FERYRT" => d.push(stroke(60, GREY, 1.0, Dash::Dotted)),
         "RESARE_LINE" => {
@@ -284,12 +337,8 @@ pub fn style(layer: &str, f: &Feature) -> Vec<Draw> {
             };
             d.push(stroke(65, c, 1.2, Dash::Dashed));
         }
-        "ACHARE_LINE" | "CBLARE_LINE" | "PIPARE_LINE" | "OSPARE_LINE" => {
-            d.push(stroke(65, MAGENTA, 1.2, Dash::Dashed))
-        }
-        "DRGARE_LINE" | "DMPGRD_LINE" | "MARCUL_LINE" => {
-            d.push(stroke(65, GREY, 1.0, Dash::Dashed))
-        }
+        "ACHARE_LINE" | "CBLARE_LINE" | "PIPARE_LINE" | "OSPARE_LINE" => d.push(stroke(65, MAGENTA, 1.2, Dash::Dashed)),
+        "DRGARE_LINE" | "DMPGRD_LINE" | "MARCUL_LINE" => d.push(stroke(65, GREY, 1.0, Dash::Dashed)),
         "RDOCAL" if line => d.push(stroke(66, MAGENTA, 1.0, Dash::Solid)),
         "LIGHT_SECTORS" => match f.str("TYPE") {
             Some("sector") => {
@@ -304,14 +353,13 @@ pub fn style(layer: &str, f: &Feature) -> Vec<Draw> {
         },
 
         // ---------------- Point symbols ----------------
-        "LNDARE_POINT" if point => d.push(Symbol {
-            shape: Shape::Circle, fill: LAND, stroke: COAST, size: 5.0, min_zoom: 12.0,
-        }),
-        "BUISGL" if point => d.push(Symbol {
-            shape: Shape::Square, fill: BUILDING, stroke: GREY, size: 4.0, min_zoom: 13.5,
-        }),
+        "LNDARE_POINT" if point => d.push(Symbol { shape: Shape::Circle, fill: LAND, stroke: COAST, size: 5.0, min_zoom: 12.0 }),
+        "BUISGL" if point => d.push(Symbol { shape: Shape::Square, fill: BUILDING, stroke: GREY, size: 4.0, min_zoom: 13.5 }),
         "UWTROC" => d.push(Symbol {
-            shape: Shape::Plus, fill: BLACK, stroke: BLACK, size: 8.0,
+            shape: Shape::Plus,
+            fill: BLACK,
+            stroke: BLACK,
+            size: 8.0,
             min_zoom: if f.num("PRIO") == Some(1.0) { 12.0 } else { 13.5 },
         }),
         "WRECKS" => {
@@ -344,12 +392,8 @@ pub fn style(layer: &str, f: &Feature) -> Vec<Draw> {
                 d.push(Label { runs: vec![run(text, 11.0)], color: BLACK, prio: 40, min_zoom, offset: [8.0, 8.0] });
             }
         }
-        "MORFAC" => d.push(Symbol {
-            shape: Shape::Square, fill: BLACK, stroke: BLACK, size: 4.0, min_zoom: 13.0,
-        }),
-        "LNDMRK" => d.push(Symbol {
-            shape: Shape::Ring, fill: BLACK, stroke: BLACK, size: 9.0, min_zoom: 11.0,
-        }),
+        "MORFAC" => d.push(Symbol { shape: Shape::Square, fill: BLACK, stroke: BLACK, size: 4.0, min_zoom: 13.0 }),
+        "LNDMRK" => d.push(Symbol { shape: Shape::Ring, fill: BLACK, stroke: BLACK, size: 9.0, min_zoom: 11.0 }),
         "BOYS" | "BEACONS" => {
             let c = f.list_first("COLOUR").map(colour_token).unwrap_or(GREY);
             let shp = f.num("BOYSHP").or(f.num("BCNSHP")).unwrap_or(0.0) as i64;
@@ -379,9 +423,7 @@ pub fn style(layer: &str, f: &Feature) -> Vec<Draw> {
                 d.push(Label { runs: vec![run(t, 11.0)], color: BLACK, prio: 25, min_zoom: 12.5, offset: [-6.0, y] });
             }
         }
-        "LIGHTS" => d.push(Symbol {
-            shape: Shape::Diamond, fill: MAGENTA, stroke: MAGENTA, size: 9.0, min_zoom: 10.0,
-        }),
+        "LIGHTS" => d.push(Symbol { shape: Shape::Diamond, fill: MAGENTA, stroke: MAGENTA, size: 9.0, min_zoom: 10.0 }),
         "LIGHTHOUSES" => {
             d.push(Symbol { shape: Shape::Diamond, fill: MAGENTA, stroke: BLACK, size: 13.0, min_zoom: 9.0 });
             let mut runs = Vec::new();

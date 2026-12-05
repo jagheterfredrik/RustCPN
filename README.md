@@ -42,6 +42,15 @@ How features are drawn is picked in the **Style** menu in Settings › Chart, or
 - **`basic`**: the built-in style alone: S-52-like colours, simple shapes and labels, with the
   Swedish 3/6 m depth scheme.
 
+Light sectors are drawn as short coloured arcs near the light (23 m per nautical mile of
+range) with dashed rays along the sector limits, in every portrayal. They come from the
+chart's `LIGHT_SECTORS` layer, or, for a chart without one (such as a chart made from
+OpenStreetMap), are built from the lights' `SECTR1`/`SECTR2`, `COLOUR` and `VALNMR`.
+
+Depth contours carry their depth written along the line, and recommended tracks and
+navigation lines their bearing (`ORIENT`), overhead cables their clearance (`VERCLR`): such
+labels sit where the line runs straight, turned to follow it.
+
 With S-101, the safety contour (and safety depth) is `--min-depth` (default 3 m); the shallow
 and deep contours are 2 m and 10 m, with four depth shades. The S-57 attributes S-101 moved
 around are mapped: `OBJNAM` becomes `featureName`, `SECTR1`/`SECTR2` the sector limits, a
@@ -66,7 +75,13 @@ cargo run --release -- --help
 
 ### The phone layout and GPS
 
-`--mobile` shows the phone layout instead of the panel: map buttons down the right edge (day/night,
+Phone, tablet and desktop share one layout (`src/mobile.rs`). On a wide screen (an iPad, a desktop
+window) the panel and sheets dock in a column at the left that a tab on its edge (or a swipe) slides
+in and out. It starts hidden; the search button opens or hides it, a dropped pin opens it, and closing
+that pin hides it again unless the pin was found with search (then the list comes back). On a desktop a click is a tap and a right click a long press. `--classic` brings back the old
+desktop panel for now. `--mobile` previews a phone or tablet with its screen insets.
+
+The phone layout: map buttons down the right edge (day/night,
 chart and style, follow the ship, zoom) and a panel at the bottom with speed over ground in knots,
 course over ground, and a button that starts and stops a trip (distance in nautical miles and time
 since the start; the screen stays on while a trip runs). The own ship is drawn with a course line
@@ -78,6 +93,163 @@ moves a simulated ship from that point:
 ```bash
 cargo run --release -- chart.mbtiles --mobile --sim-gps 18.66,59.31,7.4,249 --size 402x874 --dpr 3
 ```
+
+**Touch gestures** (as in Apple and Google Maps; `src/gesture.rs`), on the phone layout and any
+touch screen; mouse and trackpad are unchanged:
+
+- One finger drags (and glides when flicked), two pinch to zoom and twist to turn (15°, see
+  *Course up*).
+- Double tap (two taps within 0.25 s and 30 px): zoom in a level, eased over 0.25 s, about the
+  tapped point.
+- Tap, then touch again and drag (the second touch within 0.25 s and 30 px of the tap): zoom
+  continuously, down in and up out, a level per 150 px. Lifting while still moving lets the zoom
+  carry on and slow to a stop, like the pan glide; a touch catches it.
+- Two-finger tap (both down and up within 0.3 s, neither moving over 20 px): zoom out a level, eased.
+- Long press (0.45 s, within 10 px): drops a pin. The second touch of a tap-drag never does.
+- While following the ship these zooms keep following, about the ship rather than the finger.
+- A single tap waits 0.25 s to see if a second follows, so the first tap of a double tap never
+  opens a pin. Taps on the buttons and sheets are immediate.
+
+**Planning from anywhere.** The pin sheet has *Route here* (the pin becomes the destination) and
+*Start here* (the pin becomes the start; a destination already set is kept). *Route here*
+picks the start (`src/start.rs`, `default_start`), never one within 100 m of the destination:
+
+1. Under way (2 kn or more, or a trip running) with a fix: the own position.
+2. With a home port: the own position when the fix is more than 2 nm from home (out on a
+   trip, even ashore at a guest harbour); home when within 2 nm of it or without a fix.
+3. Otherwise the own position when it is on or by charted water (within 150 m) and within
+   20 nm of the destination; else (planning at home, the fix on land) the last start used
+   (saved with the settings as `last_start`), else the saved place nearest the destination,
+   else it asks "Long-press where to start".
+
+Whenever there is a fix and the start is not the own position, the route card offers *Start
+from my position instead*. Picking the own position by hand (that link, or *My position* in
+the list) remembers the spot as the last start ("Near Grinda"), so the next route planned
+from the same spot (within 200 m) starts there too; near home, home still wins. A start
+already chosen by hand (a place, not the own position) is kept for the next destination. The
+card shows *From: …*; a tap opens a list: my position, *Home (name)*, *Pick on chart* (the
+next long press or tap sets the start) and the saved places nearest the destination first.
+Pressing *Start* later picks the route up at the leg nearest the boat, wherever that is;
+until then a fix more than 1 nm off the route counts the whole route as still to go.
+
+**Home port.** One saved place can be the home port: *Set as home port* under the pin
+sheet's buttons (saving the place if it is not saved yet), *Remove home port* to undo; on a
+computer, *Set as home port* in a saved place's menu. It is drawn with a house instead of a
+star, comes first in the saved list with its distance and bearing, and the list's *Go home*
+button routes there from the own position (from the default start without a fix). Arriving
+there the route bar says "Welcome home". It is kept in `bookmarks.json` as `"home": true` on
+that place (older files without the field have no home port).
+
+**Following a route.** While a trip runs along a planned route, the bar at the top gives the
+turn, bearing, distance and time to the next waypoint ("To WP 2 of 7", "To destination",
+"Arrived"); `<` and `>` pick another waypoint. A waypoint counts as reached once the ship is
+beside a later leg or comes within the arrival circle: 15 s of sailing at the current speed,
+30 to 150 m, never less than the fix's accuracy. The legs behind are grey, and arriving
+gives a tap from the phone.
+
+**Only when something is wrong** a notice appears under the route bar: the ship more than
+25 m (or twice the fix's accuracy) off the route ("85 m right of route", amber, red past
+100 m), a weak fix ("Weak GPS · ±45 m", worse than ±25 m), a lost one ("GPS lost · last fix
+1 min ago", red, after 10 s without a fix: the ship turns grey and loses its course line), or
+no position at all while following a route. Below 0.5 m/s the course is held at its last
+good value and the course line hidden, since GPS course is noise when nearly still.
+
+**What's here?** A tap on a buoy, beacon, light, rock or other charted point drops the pin
+on it; the pin's sheet lists what is charted there with the chart's own symbol: the kind of
+object ("Port lateral buoy", "Rock, awash"), its name, and the details that matter afloat
+(light characteristics, depths, clearances, restrictions, speed limits, seasons). A long
+press lists everything at that spot, depth areas included.
+
+**Course up.** The compass button (under search on the phone, above the zoom buttons on a
+computer) always shows the chart's rotation (where north is) and picks *north up* (the default)
+or *course up*. The mode is saved with the settings; a rotation turned by hand is not. Course up
+and leg up act only while the chart follows the ship: on the phone while the locate arrow is on
+(filled); on a computer, which has no locate arrow, while there is a fix in the middle of the view
+(within a quarter of the window's shorter side of the centre) and the chart was not turned by hand.
+Course up is made not to swim:
+
+- *Leg up*: while a trip follows a route, the leg being sailed points straight up. The chart
+  turns only when a waypoint is passed, in one eased turn of about a second, and is rock steady
+  in between, whatever the boat's heading does.
+- *Course up* (no route): the course over ground averaged over the last 15 s. The chart turns
+  only once that is more than 15° from the chart's rotation, then follows it at most 10°/s,
+  easing in and out, until it is on it again. Below 1 kn (drifting, at anchor) it holds.
+- Nothing turns while a finger is on the chart; a turn under way waits until it lifts. While
+  following the ship it sits in the lower third of the screen, so more of the way ahead shows.
+- Course up works only while following the ship. On the phone, panning away (the locate arrow
+  goes off) drops it to north up but holds the chart at its angle, no snap to north; the locate
+  arrow follows again and turns the chart to north in one eased turn of about a second. (On a
+  computer, course up stays picked and turns the chart again once the ship is mid-screen.)
+- Two fingers twisted on the chart (or a trackpad rotation on a Mac) turn it about the middle of
+  the gesture, in either mode: only once the twist adds up to 15°, so pinch-zooming doesn't turn
+  it, and from there 1:1 with the fingers, without a jump. Turning by hand stops following, like
+  panning (otherwise the mode would turn the chart straight back). Within 3° of north the chart
+  sticks at north while twisting, and follows the fingers again past that; let go within 5° of
+  north and it eases onto north (in about 0.15 s). Right-drag does not turn it: the right button
+  opens the menu.
+- The compass's ring shows the mode: a plain outline for north up, solid yellow while course up
+  (or leg up) is turning the chart, dashed yellow while course up waits for a fix (or, on a
+  computer, for the ship to be mid-screen). Its needle always shows where north is, also on a chart turned by hand.
+- A single tap on the compass, no hidden long press: with the chart off north (turned by hand,
+  course up, or course up on hold) it turns to north in a quick eased turn of about a third of a
+  second and picks north up; with the chart at north it picks course up, without moving the
+  chart. On the phone that needs the chart to be following: otherwise the tap only says "Follow
+  your position first". Course up driving with the boat heading due north also goes back to north up. Each
+  change flashes a short label beside the button, "North up", "Course up" or "Leg up" (on a
+  route); without a fix it says "No GPS position", and course up starts once a fix arrives. The
+  compass works while the touch lock is on, and north up keeps the lock (still following).
+- Labels and point symbols stay upright (only their positions turn); labels along lines (depth
+  contours) keep following their line, turned half round where they would read upside down;
+  symbols the style turns from north (`icon-rotation-alignment: map`, S-101 `GeographicCRS`
+  rotations) turn with the chart.
+
+`--orientation north|course` (or `RUSTCPN_ORIENTATION`) picks the orientation for the run and
+`--rotation DEG` fixes the chart's rotation (the bearing at the top) whatever the mode, for
+screenshots; headless runs show the rotation the turn would end on.
+
+**Touch lock.** The locate arrow has three states: off (outline, the chart browsed by hand),
+following (filled) and locked (filled, with a yellow padlock). A tap turns following on; holding
+the arrow half a second locks, and holding it again unlocks, each with a light haptic. A tap
+while following only says "Hold to lock". Locking needs a current position: without one the
+hold shows "No GPS position" and stays following. While locked the chart ignores every touch (pan, glide, pinch, twist, tap, long
+press, double tap, tap-drag and two-finger tap zoom), against a wet sleeve or spray; the + / − buttons, route bar, panel, compass, day/night
+and search still work, and course up / leg up go on as while following. A tap on the arrow then
+only shows "Hold to unlock". Losing the fix keeps the lock. It is not saved: each start begins following.
+
+Testing on a computer: `RUSTCPN_NAVIGATING=1` starts a trip, `RUSTCPN_SIM_ACCURACY=M` sets the
+simulated fix's accuracy (default 5 m) and `RUSTCPN_SIM_AGE=S` makes it that many seconds old,
+`RUSTCPN_DEBUG_PIN=LON,LAT` drops a pin and `RUSTCPN_DEBUG_SHEET=2` opens its sheet pulled up,
+`RUSTCPN_DEBUG_ROUTE_TO=LON,LAT` routes there as *Route here* does (choosing the start) and
+`RUSTCPN_DEBUG_START_PICKER=1` opens the list of starts (`RUSTCPN_BOOKMARKS=FILE` for saved places,
+`"home": true` on one of them for the home port), `RUSTCPN_DEBUG_SAVED=1` opens the saved list
+`RUSTCPN_DEBUG_LOCKED=1` starts with the touch lock on and `RUSTCPN_DEBUG_FREE=1` starts with
+the locate arrow off:
+
+```bash
+RUSTCPN_NAVIGATING=1 RUSTCPN_SIM_ACCURACY=45 cargo run --release -- chart.mbtiles --mobile \
+  --sim-gps 18.71,59.37,7,60 --route 18.71,59.37:18.80,59.40 --size 402x874 --dpr 2 --screenshot weak.png
+RUSTCPN_NAVIGATING=1 cargo run --release -- chart.mbtiles --mobile --orientation course \
+  --sim-gps 18.71,59.37,7,60 --route 18.71,59.37:18.80,59.40 --size 402x874 --dpr 2 --screenshot leg-up.png
+```
+
+More screenshot and diagnostic knobs: `RUSTCPN_DEBUG_DASH_H=PX` holds the phone dashboard at that
+height, `RUSTCPN_DEBUG_QUERY=TEXT` starts the phone search with that text, `RUSTCPN_DEBUG_ZONE=M`
+shows the safe zone at that width (and prints how long each safe zone took to build),
+`RUSTCPN_DEBUG_SIZES=1` prints the window, renderer and egui sizes once at start-up, and
+`RUSTCPN_TIMING=1` prints the time each route-planning step took, and `RUSTCPN_DEBUG_TESS=1`
+prints each chart polygon or line that could not be tessellated (it is left out of the chart).
+`RUSTCPN_NO_CACHE=1` reads every tile at load instead of taking the load results kept from the
+last time (see *Memory and loading*), and keeps none.
+
+All environment variables at a glance (the debug ones are read once, in `src/debug.rs`):
+
+| Kind | Variables |
+|---|---|
+| Settings files | `RUSTCPN_SETTINGS`, `RUSTCPN_BOOKMARKS`, `RUSTCPN_LAST_CHART`, `RUSTCPN_LAST_STYLE` |
+| Run options | `RUSTCPN_ORIENTATION`, `RUSTCPN_NO_CACHE` |
+| Screenshot fixtures | `RUSTCPN_NAVIGATING`, `RUSTCPN_DEBUG_LOCKED`, `RUSTCPN_DEBUG_FREE`, `RUSTCPN_DEBUG_SAVED`, `RUSTCPN_DEBUG_QUERY`, `RUSTCPN_DEBUG_START_PICKER`, `RUSTCPN_DEBUG_DASH_H`, `RUSTCPN_DEBUG_PIN`, `RUSTCPN_DEBUG_ROUTE_TO`, `RUSTCPN_DEBUG_SHEET`, `RUSTCPN_DEBUG_ZONE`, `RUSTCPN_DEBUG_KEY`, `RUSTCPN_DEBUG_WHATS_HERE`, `RUSTCPN_SIM_ACCURACY`, `RUSTCPN_SIM_AGE` |
+| Diagnostics | `RUSTCPN_DEBUG_IDENTIFY`, `RUSTCPN_DEBUG_ICONS`, `RUSTCPN_NO_DECLUTTER`, `RUSTCPN_DEBUG_SIZES`, `RUSTCPN_NARROW_DEBUG`, `RUSTCPN_TIMING`, `RUSTCPN_DEBUG_TESS`, `RUSTCPN_S101_TRACE`, `RUSTCPN_S101_DUMP` |
+| iOS scripts | `RUSTCPN_TEAM`, `RUSTCPN_BUNDLE_ID`, `RUSTCPN_FEATURES` (Cargo features for `ios/build.sh`, e.g. `s101`) |
 
 ### iOS
 
@@ -161,7 +333,7 @@ my-chart/
 └── symbols/sprites/{light,night}/sprite[@2x].{json,png}
 ```
 
-Controls: drag to pan, scroll or pinch to zoom (touch screens too: one finger pans, two pinch), right-click for the point menu, `/` or `Cmd+F`
+Controls: drag to pan, scroll or pinch to zoom (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, right-click for the point menu, `/` or `Cmd+F`
 to search, `N` day/night, `C` next chart, `R` reset, `+`/`-`, arrow keys, `Esc` closes the menu.
 The window title shows the cursor position, zoom and CPU time per frame (with the UI's share);
 waiting for the display (vsync) is not counted. `--bench N` opens the window, pans for N frames
@@ -174,7 +346,7 @@ An egui panel down the left side of the chart: a search box, then two tabs (**Ro
 make it wider or narrower (double-click the edge for the default width; the width is saved);
 `«` hides it and `/` brings it back. Search results replace the tab while the search box has
 text. On the chart: day/night and Settings at the top right (and a note while a chart loads), `+`/`−` zoom at
-the bottom right, and a scale bar with the view centre's position and the zoom level at the bottom
+the bottom right with the compass above them (north up / course up, see the phone layout), and a scale bar with the view centre's position and the zoom level at the bottom
 right of the panel. The panel is as tall as its content, at most the window.
 
 - **Search**: fuzzy search over every named feature (`OBJNAM`: places, sea areas, beacons,
@@ -203,11 +375,18 @@ right of the panel. The panel is as tall as its content, at most the window.
   the distance you would sail meanwhile, and list the locks passed. Bridge clearances are not
   checked. Shows distance, time at the given speed, waits, the share on fairways/tracks, and
   course and distance per leg.
+- **What's here?** and **Chart key** (right-click menu): *What's here?* lists the charted
+  objects within a few pixels of the point and the areas it lies in, each with the chart's own
+  symbol and its details in words (see the phone's pin sheet above). *Chart key* lists the kinds
+  of object in view with their symbol and how many there are, updated as the view moves (zoomed
+  out too far, it asks you to zoom in). The symbols are shown with Mapbox GL styles only.
+  Headless: `RUSTCPN_DEBUG_WHATS_HERE=LON,LAT` and `RUSTCPN_DEBUG_KEY=1` open them;
+  `RUSTCPN_DEBUG_IDENTIFY=LON,LAT` prints what is charted at a point.
 - **Settings** (the gear, top right), in three tabs: *Routing* (above), *Chart* (chart, style, the
   Charts and Styles folders, the debug grid) and *Display* (anti-aliasing, GPU). The folders (*Choose…* opens a folder picker,
   *Automatic* goes back to looking for `data/` and `style/`; the chart lists update and the
   chart reloads if needed), the route settings, day/night, anti-aliasing, GPU preference
-  and the panel width are saved as you change them to `settings.json` next to
+  the panel width and the chart orientation are saved as you change them to `settings.json` next to
   `bookmarks.json` (override with `RUSTCPN_SETTINGS=path`) and restored at start-up.
   Command-line options override them for that run; headless `--screenshot` runs neither read
   nor write them.
@@ -224,8 +403,17 @@ anti-aliasing.
 
 See [`src/route.rs`](src/route.rs).
 
-Each z14 tile is rasterised at load time into a 128×128 grid (about 10 m per cell; 237 MB
-for a 14k-tile data set, built in parallel with the geometry). Shoreline constructions
+Each z14 tile is rasterised into a 128×128 grid (about 10 m per cell) when a route first needs
+it: before a search, the tiles of its window are rasterised in parallel, and other reads of the
+grid (the safe zone, tapping the chart) rasterise the tiles they touch. A tile whose cells are
+all alike (all land, or all deep water: most of them) keeps one value instead of 16 KB. After
+the search the window's tiles stay, so planning again as a marker is dragged or a setting
+changed reuses them. Only those within a tile (~1.2 km) of the route are kept once the tiles
+pass 48 MB (iOS) or 192 MB, and otherwise: on iOS, when the app goes to the background or iOS
+warns it is low on memory (rasterising tiles again costs battery, holding them costs nothing
+until then); elsewhere, once routing has been left alone for 30 s. A 37 nm route through the
+Stockholm archipelago rasterises about 3,300 of 14,500 tiles (~42 MB) and keeps ~200 (~7 MB);
+rasterising the whole data set would take ~240 MB. Shoreline constructions
 (quays, piers) are drawn as thin 8-connected lines, one cell per step, so a narrow canal
 or a bridge opening between fender walls stays open while piers stay watertight (the search
 never cuts a corner). Lighthouses and beacons block their cell like islets (they often stand
@@ -287,7 +475,7 @@ without first searching all the water connected to A.
 wide channel under a bridge between two fender walls, which the grid draws as walls. So each
 crossing is planned again on a 4× finer grid (~2.4 m cells) from ~115 m before it to ~115 m
 after (overlapping stretches together, at most 3×3 tiles), rasterised on demand from the
-tiles, whose bytes are kept after loading for this (for MBTiles, still compressed). If that
+tiles, read again from the file. If that
 route crosses less, it replaces the stretch: a real passage then needs no crossing at all,
 otherwise the crossing is measured at the finer resolution. Each remaining crossing is listed
 as a warning with its position, length and the shallowest charted depth on it. The finer grid
@@ -295,11 +483,11 @@ has no lock chambers or two-way route areas, so stretches near a lock are not re
 
 **Narrow passages**: the grid samples each ~10 m cell at its centre, so a passage
 narrower than about a cell and a half can be cut, and the planner then takes any detour that
-exists, however long, without noticing. So narrow passages are looked for as well: at load, cells that have deeper charted water
+exists, however long, without noticing. So narrow passages are looked for as well: as each tile is rasterised, cells that have deeper charted water
 somewhere inside than their centre shows (the edge of a deeper depth area crosses them, or a
 thin shoreline construction is drawn over them; not where a rock, wreck or beacon stands) are
-remembered as candidates, one bit per cell, kept apart from the depth grid (~12 MB more for
-14k tiles). The search may pass through candidate cells that are too shallow or blocked at an
+remembered as candidates, one bit per cell, kept apart from the depth grid (2 KB per tile
+that has any). The search may pass through candidate cells that are too shallow or blocked at an
 extra cost (each counts as 20 cells, ~200 m), so open water still wins when the detour is
 short. A route that uses candidates is not trusted: each such stretch is checked against the
 chart's own outlines. The depth-area, land and shoreline-construction edges within ~150 m of
@@ -337,31 +525,50 @@ opening hours, bridge clearances and depth contours inside an area are ignored.
 |---|---|---|
 | Decode | `src/mvt.rs` | Hand-written protobuf/MVT decoder, no codegen. |
 | Style | `src/style.rs` | S-57 layer and attributes → fill, stroke, symbol or label. Colours are palette indices (like S-52 colour tokens), so switching day/night only changes one uniform. |
-| Build | `src/scene.rs` | At load, every tile of every zoom level is read in parallel (rayon) for its labels, icons, named places and routing data, and the tiles are grouped into blocks of 8×8. A block's fills and lines are built only when it is needed: polygons are clipped to the tile square and tessellated with lyon, lines are clipped and stroke-tessellated once at unit width, and the block's geometry is merged into buffers sorted by draw priority. |
+| Build | `src/scene.rs` | At load, every tile of every zoom level is read in parallel (rayon) for its labels, icons, named places, lock gates and two-way route outlines, and the tiles are grouped into blocks of 8×8 (the results are kept on disk for next time, see *Memory and loading*). A block's fills and lines are built only when it is needed: polygons are clipped to the tile square and tessellated with lyon, lines are clipped and stroke-tessellated once at unit width, and the block's geometry is merged into buffers sorted by draw priority. |
 | Streaming | `src/stream.rs` | Each time the chart is drawn, the blocks it is missing (in view first, nearest the middle first, then those one view-width around) go to two worker threads, and finished blocks are uploaded to the GPU between frames. When the streamed geometry passes a budget (384 MB on iOS, 1.5 GB elsewhere) the blocks drawn least recently are freed. |
 | Zoom levels | `src/lod.rs` | Each frame the most detailed level is used until the camera is 4 zoom levels below it (z14 down to zoom 10, exclusive), then the next level down. The chosen level draws first and marks its tiles in a stencil mask; other levels only fill the gaps. Blocks that are off-screen or fully covered by a better level are skipped on the CPU; while a block is still streaming in, the coarser level's block under it is drawn instead. |
 | Icons | `src/mbstyle.rs`, `src/sprites.rs` | The style's `icon-image`, `filter`, `icon-size`, `icon-rotate` and min/max zoom rules are evaluated by a small Mapbox-expression interpreter. Icons come from the day/night sprite sheets (1× or 2× by display scale) and are drawn centred on the feature, as in Mapbox GL. `line-pattern` (cables, pipelines, restricted-area edges, ferries…) and `fill-pattern` (unsurveyed areas, woods, reed…) use the same rules: line patterns stretch across the line width and repeat along it; fill patterns tile at their pixel size per integer zoom. |
-| Text | `src/text.rs` | Glyphs are rasterised at their exact on-screen pixel size from a system font (Helvetica Neue Medium on macOS and iOS, with fallbacks for Linux and Windows, or a `.ttf` in a `fonts/` folder next to the program), snapped to the pixel grid and sampled 1:1. The halo is pre-dilated into a second channel. The atlas is rebuilt when the display scale changes. Labels are laid out once and decluttered on the CPU in priority order with a screen grid whenever the camera moves. |
-| Tiles | `src/tiles.rs` | Tile folder or MBTiles file. |
+| Text | `src/text.rs` | Glyphs are rasterised at their exact on-screen pixel size from a system font (Helvetica Neue Medium on macOS and iOS, with fallbacks for Linux and Windows, or a `.ttf` in a `fonts/` folder next to the program), snapped to the pixel grid and sampled 1:1. The halo is pre-dilated into a second channel. The atlas is rebuilt when the display scale changes. Labels are laid out once and decluttered on the CPU in priority order with a screen grid whenever the camera moves. Labels along lines are turned in the vertex shader (and filtered, as they no longer land 1:1 on pixels). |
+| Icon declutter | `src/text.rs` (`IconPlacer`) | With the labels, icons are placed greedily: buoys, beacons, lights, topmarks and dangers (rocks, wrecks, obstructions) are always shown; harbour and navigation facilities, then area information symbols, then the rest (buildings, seabed, land) give way where they would overlap an icon already placed. Sprites at the same point form one symbol and are shown or hidden together. The result is a per-sprite visibility buffer the sprite shader reads. `RUSTCPN_NO_DECLUTTER=1` shows every icon; `RUSTCPN_DEBUG_ICONS=1` prints how many were hidden. |
+| Tiles | `src/tiles.rs` | Tile folder or MBTiles file, each tile read when needed (MBTiles: by SQLite query, one connection per thread reading). |
 | Routing | `src/route.rs` | Depth grid, locks, route planner. |
 | | `src/mesh.rs` | Narrow passages checked against the chart outlines (constrained Delaunay triangulation, `spade`). |
-| UI | `src/ui.rs`, `src/search.rs`, `src/geo.rs` | egui panel drawn into the same frame after the chart; markers and the route are painted by egui in screen space from the camera. |
+| UI | `src/ui.rs`, `src/mobile.rs`, `src/state.rs`, `src/draw.rs`, `src/persist.rs`, `src/search.rs`, `src/geo.rs`, `src/units.rs` | the shared phone/tablet/desktop layout (`mobile.rs`; the old desktop panel `ui.rs` with `--classic`) drawn into the same frame after the chart, both driving the shared state in `state.rs` (route, saved places, planner settings; saved by `persist.rs`); markers and the route are painted by egui in screen space from the camera (`draw.rs`). |
+| Orientation | `src/orient.rs`, `Camera` in `src/main.rs` | The camera has a rotation (the bearing at the top) besides its centre and scale; `world_to_screen`/`screen_to_world`, panning, the overlays and hit tests all go through it, and the shader turns world offsets (positions, line normals) the same way while icon and glyph quads stay screen-aligned. Culling and label/icon declutter use the bounding box of the turned view. `Rotator` decides the rotation each frame (leg up, averaged course with a dead band and rate limit, held while the chart is being moved). |
 | Render | `src/render.rs`, `src/shader.wgsl` | Pipelines for fills, lines, symbols, sprites and text with configurable MSAA, drawn to a non-sRGB target so blending happens in gamma space as in a browser. The chart is drawn into an overscan cache larger than the window, so panning within the margin is a texture copy. Lines are extruded along their normals in the vertex shader, so widths and dash patterns stay in screen pixels at every zoom. Built-in symbols are instanced quads drawn with SDF shapes. |
 
-A 14.5k-tile data set (z10 + z14, 620k features) opens in about 1 s on an M1 Max, using
-about 1 GB of memory at harbour scale instead of the 5 GB its whole geometry takes. Panning
-within loaded blocks only updates the uniform buffer and the visible glyph list.
+Panning within loaded blocks only updates the uniform buffer and the visible glyph list.
+
+### Memory and loading
+
+Nothing proportional to the chart's size is held but its labels and icons (~25 MB for 620k
+features). The tiles stay in their file and are read again when needed: a block's fills and lines
+as it comes into view (`src/stream.rs`), a depth-grid tile when a route needs it (`src/route.rs`),
+the features under a tap. What reading every tile at load gives (labels, icons, named places, lock
+gates, two-way route outlines) is kept in `~/Library/Caches/RustCPN/charts/` (Linux:
+`~/.cache/RustCPN/charts/`), one file per chart, so opening a chart again reads that file instead
+of its tiles. It is made again when the chart file, the style or sprite sheets, or the program
+change. S-101 load results are not kept: its rules keep state about the chart as its tiles are
+read.
+
+A 14.5k-tile data set (z10 + z14, 620k features, 66 MB MBTiles) on an M1 Max opens in 0.6 s
+(0.13 s with the kept load results) and holds ~95 MB once loaded (peak ~130 MB while loading).
+In the window at harbour scale it uses ~570 MB in all, most of it the
+GPU's: the streamed blocks, and the overscan cache with its MSAA and stencil targets (~180 MB
+at 4× MSAA on a Retina display). The whole geometry would take 5 GB.
 
 ## Limitations
 
 - Tiles are read from a local folder or MBTiles file; there is no fetching from a tile server.
-  All tiles are read once at load (for labels, search and routing), so opening a chart still
-  takes time in proportion to its size.
-- Icons are not decluttered. Area labels sit on the published label point. Text does not
-  follow lines.
+  The first time a chart is opened (with a given style) all its tiles are read, for labels,
+  icons and search, so that takes time in proportion to its size.
+- Marks, lights and dangers are never hidden, so where they crowd at small scale they still
+  overlap. Area labels sit on the published label point. Labels along lines are straight,
+  turned to the line where it runs straight; they don't bend with it.
 - The built-in style's depth colours use the Swedish 3/6 m scheme for every country.
-- S-101: light sector arcs and other geometry the rules build around a feature (augmented
-  rays, arcs and paths) are not drawn; nor are symbol offsets, text placement features or
+- S-101: the geometry the rules build around a feature (augmented rays, arcs and paths) is not
+  drawn (light sectors are drawn by RustCPN's own style instead, see Portrayal); nor are symbol offsets, text placement features or
   information types. Lines and fills ignore scale minimums. Loading takes several times
   longer than with the built-in style, since every feature goes through the Lua rules.
   The settings panel's *Min depth* doesn't change the safety contour of an open chart.

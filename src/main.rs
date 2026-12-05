@@ -9,9 +9,11 @@
 //!             [--pref-depth M] [--fairway-pref PCT] [--smoothing PCT]
 //!             [--shore M] [--shortest] [--narrow-width M] [--grid]
 //!             [--bench FRAMES] [--msaa 1|2|4|8] [--switch-to CHART] [--switch-style STYLE]
-//!             [--mobile] [--sim-gps LON,LAT,KNOTS,COURSE]
+//!             [--mobile] [--sim-gps LON,LAT,KNOTS,COURSE] [--orientation north|course] [--rotation DEG]
 //!
-//! Drag (mouse or one finger) to pan, scroll/pinch (trackpad or two fingers) to zoom, right-click for route/save menu,
+//! Drag (mouse or one finger) to pan, scroll/pinch (trackpad or two fingers) to zoom, twist (trackpad or two fingers)
+//! to turn; on a touch screen double tap or tap-drag (down in, up out) zooms in and a two-finger tap out (src/gesture.rs);
+//! right-click for route/save menu,
 //! / to search, N day/night, C next chart, R reset view, +/- zoom, arrows pan, Esc closes the menu.
 //!
 //! Without a path it opens the chart used last, else the first one in the
@@ -23,32 +25,41 @@
 // it is started from Explorer. See `attach_console` for terminals.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod debug;
+mod draw;
 mod geo;
+mod gesture;
 mod gps;
+mod identify;
 #[cfg(target_os = "ios")]
 mod ios;
-mod mobile;
 mod lod;
-mod mesh;
 mod mbstyle;
+mod mesh;
+mod mobile;
 mod mvt;
+mod orient;
 mod osm;
+mod persist;
 mod render;
 mod route;
-mod scene;
-mod styles;
-mod search;
-mod stream;
-mod tiles;
 #[cfg(feature = "s101")]
 mod s101;
+mod scene;
+mod search;
 mod sprites;
+mod start;
+mod state;
+mod stream;
 mod style;
+mod styles;
 mod text;
+mod tiles;
 mod ui;
+mod units;
 
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -59,7 +70,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use lod::{FramePlan, Lod};
-use render::{ChartFrame, Globals, GpuOptions, Renderer, OVERSCAN};
+use render::{ChartFrame, Globals, GpuOptions, OVERSCAN, Renderer};
 use scene::{Scene, TILE};
 
 struct Args {
@@ -99,10 +110,17 @@ struct Args {
     switch_to: Option<String>,
     /// Headless test: switch to this style (key or label) before the screenshot.
     switch_style: Option<String>,
-    /// The phone layout (always on iOS).
+    /// `--mobile`: preview the phone or tablet with its screen insets (on
+    /// iOS always). The same layout is the desktop's too, without insets.
     mobile: bool,
+    /// `--classic`: the desktop's old panel instead of the shared layout.
+    classic: bool,
     /// A simulated own position: start, speed (kn) and course.
     sim_gps: Option<[f64; 4]>,
+    /// North up or course up for this run (overrides the saved choice).
+    orientation: Option<orient::Mode>,
+    /// A fixed rotation (bearing at the top, °), for testing.
+    rotation: Option<f64>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -138,8 +156,15 @@ fn parse_args() -> anyhow::Result<Args> {
         switch_to: None,
         switch_style: None,
         mobile: cfg!(target_os = "ios"),
+        classic: false,
         sim_gps: None,
+        orientation: None,
+        rotation: None,
     };
+    // RUSTCPN_ORIENTATION=course does what --orientation does.
+    if let Ok(v) = std::env::var("RUSTCPN_ORIENTATION") {
+        a.orientation = Some(orient::Mode::parse(&v).ok_or_else(|| anyhow::anyhow!("RUSTCPN_ORIENTATION: north or course"))?);
+    }
     let mut dir = None;
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -149,11 +174,17 @@ fn parse_args() -> anyhow::Result<Args> {
             "--no-ui" => a.no_ui = true,
             "--grid" => a.grid = true,
             "--mobile" => a.mobile = true,
+            "--classic" => a.classic = true,
             "--sim-gps" => {
                 let v: Vec<f64> = val()?.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
                 anyhow::ensure!(v.len() == 4, "--sim-gps LON,LAT,KNOTS,COURSE");
                 a.sim_gps = Some([v[0], v[1], v[2], v[3]]);
             }
+            "--orientation" => {
+                let v = val()?;
+                a.orientation = Some(orient::Mode::parse(&v).ok_or_else(|| anyhow::anyhow!("--orientation: north or course, not {v}"))?);
+            }
+            "--rotation" => a.rotation = Some(val()?.parse()?),
             "--bench" => a.bench = Some(val()?.parse()?),
             "--msaa" => a.msaa = Some(val()?.parse()?),
             "--shortest" => a.shortest = true,
@@ -197,7 +228,10 @@ fn parse_args() -> anyhow::Result<Args> {
                 a.size = (w.parse()?, h.parse()?);
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(18).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
+                println!(
+                    "{}",
+                    include_str!("main.rs").lines().take(18).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
+                );
                 std::process::exit(0);
             }
             _ => dir = Some(PathBuf::from(s)),
@@ -236,10 +270,10 @@ fn find_charts(extra: Option<&Path>, folder: Option<&Path>) -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(p) = extra {
-        if seen.insert(canon(p)) {
-            out.insert(0, p.to_path_buf());
-        }
+    if let Some(p) = extra
+        && seen.insert(canon(p))
+    {
+        out.insert(0, p.to_path_buf());
     }
     out
 }
@@ -256,7 +290,7 @@ fn chart_name(p: &Path) -> String {
 
 /// Where the last chart opened in the window is remembered.
 fn last_chart_file() -> Option<PathBuf> {
-    ui::config_file("RUSTCPN_LAST_CHART", "last_chart.txt")
+    persist::config_file("RUSTCPN_LAST_CHART", "last_chart.txt")
 }
 
 fn remembered_chart() -> Option<PathBuf> {
@@ -273,7 +307,7 @@ fn remember_chart(p: &Path) {
 }
 
 fn last_style_file() -> Option<PathBuf> {
-    ui::config_file("RUSTCPN_LAST_STYLE", "last_style.txt")
+    persist::config_file("RUSTCPN_LAST_STYLE", "last_style.txt")
 }
 
 fn remembered_style() -> Option<String> {
@@ -392,7 +426,7 @@ fn portrayal_for(cfg: &PortrayalCfg, opt: &StyleOpt, chart: &Path) -> anyhow::Re
     match opt {
         #[cfg(feature = "s101")]
         StyleOpt::S101 => {
-            let mut cache = cfg.s101.lock().unwrap();
+            let mut cache = cfg.s101.lock().expect("S-101 cache lock poisoned");
             let s = match &*cache {
                 Some(s) => s.clone(),
                 None => {
@@ -469,10 +503,15 @@ fn load_chart(path: &Path, portrayal: &scene::Portrayal) -> anyhow::Result<Loade
     Ok(Loaded { scene, index, depth })
 }
 
-/// Pan/zoom state. `center` is in world units (f64 so deep zoom stays exact).
+/// Pan/zoom/rotation state. `center` is in world units (f64 so deep zoom
+/// stays exact) and sits at the middle of the screen; `rot` is the bearing
+/// at the top of the screen (°, 0 = north up), the chart turning about the
+/// middle.
+#[derive(Clone, Copy)]
 struct Camera {
     center: [f64; 2],
     scale: f64, // logical px per world unit
+    rot: f64,
     data_zoom: u32,
 }
 
@@ -484,16 +523,45 @@ impl Camera {
     fn set_zoom(&mut self, z: f64) {
         self.scale = 512.0 / TILE * 2f64.powf(z - self.data_zoom as f64);
     }
+    /// Screen offset (logical px) of a world offset: turned by -rot.
+    fn to_screen_vec(&self, d: [f64; 2]) -> [f64; 2] {
+        let (s, c) = self.rot.to_radians().sin_cos();
+        [(d[0] * c + d[1] * s) * self.scale, (d[1] * c - d[0] * s) * self.scale]
+    }
+    /// World offset of a screen offset (logical px).
+    fn to_world_vec(&self, d: [f64; 2]) -> [f64; 2] {
+        let (s, c) = self.rot.to_radians().sin_cos();
+        [(d[0] * c - d[1] * s) / self.scale, (d[0] * s + d[1] * c) / self.scale]
+    }
+    fn world_to_screen(&self, w: [f64; 2], vp: [f64; 2]) -> [f64; 2] {
+        let d = self.to_screen_vec([w[0] - self.center[0], w[1] - self.center[1]]);
+        [d[0] + vp[0] / 2.0, d[1] + vp[1] / 2.0]
+    }
     fn screen_to_world(&self, p: [f64; 2], vp: [f64; 2]) -> [f64; 2] {
-        [
-            self.center[0] + (p[0] - vp[0] / 2.0) / self.scale,
-            self.center[1] + (p[1] - vp[1] / 2.0) / self.scale,
-        ]
+        let d = self.to_world_vec([p[0] - vp[0] / 2.0, p[1] - vp[1] / 2.0]);
+        [self.center[0] + d[0], self.center[1] + d[1]]
+    }
+    /// Moves the chart along with a finger that moved `d` logical px.
+    fn pan(&mut self, d: [f64; 2]) {
+        let w = self.to_world_vec(d);
+        self.center = [self.center[0] - w[0], self.center[1] - w[1]];
+    }
+    /// The world rect around the screen `vp` grown by `pad` px on every
+    /// side (with the chart turned, the turned rect's bounding box).
+    fn view_rect(&self, vp: [f64; 2], pad: f64) -> [f64; 4] {
+        let corners =
+            [[-pad, -pad], [vp[0] + pad, -pad], [-pad, vp[1] + pad], [vp[0] + pad, vp[1] + pad]].map(|p| self.screen_to_world(p, vp));
+        let (mut r, mut q) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for c in corners {
+            r = [r[0].min(c[0]), r[1].min(c[1])];
+            q = [q[0].max(c[0]), q[1].max(c[1])];
+        }
+        [r[0], r[1], q[0], q[1]]
     }
     /// Zoom by `factor` keeping the world point under `anchor` fixed.
     fn zoom_at(&mut self, factor: f64, anchor: [f64; 2], vp: [f64; 2]) {
         let before = self.screen_to_world(anchor, vp);
-        let z = (self.zoom() + factor.log2()).clamp(7.0, 22.0);
+        let z = (self.zoom() + factor.log2()).clamp(MIN_ZOOM, MAX_ZOOM);
         self.set_zoom(z);
         let after = self.screen_to_world(anchor, vp);
         self.center[0] += before[0] - after[0];
@@ -508,17 +576,36 @@ struct CacheKey {
     center: [f64; 2],
     /// Physical px per world unit.
     scale: f64,
+    /// Rotation (°).
+    rot: f64,
     night: bool,
 }
 
 /// Speed kept per millisecond by a chart gliding after a pan. UIKit's
 /// `UIScrollView.DecelerationRate` is 0.998 (`.normal`, lists) or 0.99
 /// (`.fast`, paging); a chart wants something in between. A flick at v px/s
-/// glides v / 1000 × r / (1 − r) px: 0.995 makes that about v / 5.
-const DECELERATION: f64 = 0.995;
+/// glides v / 1000 × r / (1 − r) px: 0.9955 makes that about v / 4.5.
+const DECELERATION: f64 = 0.9955;
 
-/// How long a finger must rest to count as a long press (UIKit uses 0.5 s).
-const LONG_PRESS: Duration = Duration::from_millis(450);
+/// The zoom range (web-map zoom).
+const MIN_ZOOM: f64 = 7.0;
+const MAX_ZOOM: f64 = 22.0;
+
+/// Zoom speed kept per millisecond by a tap-drag zoom carrying on after
+/// the finger lifts (a little quicker to settle than the pan glide).
+const ZOOM_DECELERATION: f64 = 0.993;
+
+/// How long a double tap's or two-finger tap's zoom takes (s).
+const ZOOM_ANIM: f64 = 0.25;
+
+/// A zoom easing from one level to another about a screen point.
+#[derive(Clone, Copy)]
+struct ZoomAnim {
+    from: f64,
+    to: f64,
+    start: Instant,
+    anchor: [f64; 2],
+}
 
 fn lonlat_to_world(scene: &Scene, lon: f64, lat: f64) -> [f64; 2] {
     let n = (1u64 << scene.zoom) as f64;
@@ -528,6 +615,9 @@ fn lonlat_to_world(scene: &Scene, lon: f64, lat: f64) -> [f64; 2] {
     [(x - scene.origin.0 as f64) * TILE, (y - scene.origin.1 as f64) * TILE]
 }
 
+/// Why `App::renderer` can't fail (see there).
+const NO_RENDERER: &str = "renderer used before resumed/screenshot created it";
+
 struct App {
     args: Args,
     scene: Scene,
@@ -536,6 +626,9 @@ struct App {
     renderer: Option<Renderer>,
     cursor: [f64; 2],
     drag: Option<[f64; 2]>,
+    /// Where the left button went down on the chart: let go there, it is a
+    /// tap for the shared layout.
+    click_at: Option<[f64; 2]>,
     /// Fingers on the chart (touch screens): id and last logical position.
     /// One finger pans, two pinch-zoom; a third is ignored.
     touches: Vec<(u64, [f64; 2])>,
@@ -545,9 +638,17 @@ struct App {
     /// The chart still gliding after a pan: velocity (logical px/s) and the
     /// time it was last moved.
     fling: Option<([f64; 2], Instant)>,
-    /// A finger held still on the chart: since when and where (a long press
-    /// drops a pin on the phone layout).
-    press: Option<(Instant, [f64; 2])>,
+    /// Taps, double taps, tap-drag zoom, two-finger taps and long presses
+    /// on the chart (a long press drops a pin on the phone layout).
+    gesture: gesture::Recognizer,
+    /// A double tap's or two-finger tap's zoom under way.
+    zoom_anim: Option<ZoomAnim>,
+    /// Recent tap-drag zoom levels (time, zoom) and its anchor, to carry the
+    /// zoom on when the finger lifts.
+    zoom_samples: std::collections::VecDeque<(Instant, f64)>,
+    zoom_anchor_at: [f64; 2],
+    /// A tap-drag zoom carrying on: speed (levels/s) and when last moved.
+    zoom_fling: Option<(f64, Instant)>,
     /// The last touch or click, to keep egui's follow-up frames coming
     /// for a moment after it.
     input_at: Option<Instant>,
@@ -574,16 +675,18 @@ struct App {
     sprite_src: render::SpriteSource,
     /// Level drawn first (for the title) and blocks drawn last frame.
     stats: (u32, usize),
-    tools: ui::Tools,
+    tools: state::Tools,
     gui: Option<ui::Gui>,
     /// When egui next wants a frame (cursor blink, animations).
     next_repaint: Option<Instant>,
     /// --route, applied once the UI exists.
-    pending_route: Option<(ui::Marker, ui::Marker)>,
+    pending_route: Option<(state::Marker, state::Marker)>,
     /// Charts to pick from and the one shown.
     charts: Vec<PathBuf>,
     chart: usize,
     portrayal: Arc<scene::Portrayal>,
+    /// The portrayal's symbols for the panel (identify, chart key).
+    symbols: identify::Symbols,
     /// A chart or style loading in the background: (chart, style) and the result.
     loading: Option<((usize, usize), mpsc::Receiver<anyhow::Result<Reloaded>>)>,
     /// The Style menu and the entry shown.
@@ -598,6 +701,17 @@ struct App {
     /// Own position source and its latest fix.
     gps: Option<gps::Gps>,
     fix: Option<gps::Fix>,
+    /// Turns the chart for course up / leg up.
+    rotator: orient::Rotator,
+    /// The two-finger twist under way (or trackpad rotation).
+    twist: orient::Twist,
+    /// On a computer (no follow button): the chart was turned by hand, so
+    /// the mode waits until the compass is clicked.
+    turned: bool,
+    /// The chart follows the ship this frame (the mode acts only then).
+    following: bool,
+    /// When the app started (the rotator's clock).
+    started: Instant,
     /// Streams the chart's fills and lines in (None until the event loop or
     /// the headless renderer exists).
     streamer: Option<stream::Streamer>,
@@ -628,7 +742,7 @@ impl App {
     }
 
     fn logical_viewport(&self) -> [f64; 2] {
-        let r = self.renderer.as_ref().unwrap();
+        let r = self.renderer();
         let dpr = self.dpr();
         let s = r.size();
         [s[0] as f64 / dpr, s[1] as f64 / dpr]
@@ -641,35 +755,129 @@ impl App {
     fn touch_moved(&mut self, i: usize, old: [f64; 2], vp: [f64; 2]) {
         let new = self.touches[i].1;
         let Some(&(_, other)) = self.touches.iter().enumerate().find(|&(j, _)| j != i).map(|(_, t)| t) else {
-            self.cam.center[0] -= (new[0] - old[0]) / self.cam.scale;
-            self.cam.center[1] -= (new[1] - old[1]) / self.cam.scale;
+            self.cam.pan([new[0] - old[0], new[1] - old[1]]);
             return;
         };
         let mid = |a: [f64; 2]| [(a[0] + other[0]) / 2.0, (a[1] + other[1]) / 2.0];
         let dist = |a: [f64; 2]| ((a[0] - other[0]).powi(2) + (a[1] - other[1]).powi(2)).sqrt();
         let (m0, m1) = (mid(old), mid(new));
-        self.cam.center[0] -= (m1[0] - m0[0]) / self.cam.scale;
-        self.cam.center[1] -= (m1[1] - m0[1]) / self.cam.scale;
+        self.cam.pan([m1[0] - m0[0], m1[1] - m0[1]]);
         let (d0, d1) = (dist(old), dist(new));
         if d0 > 1.0 && d1 > 1.0 {
             self.cam.zoom_at(d1 / d0, m1, vp);
+            // Fingers turning clockwise on screen turn the chart with them
+            // (the bearing at the top goes down).
+            let ang = |a: [f64; 2]| (a[1] - other[1]).atan2(a[0] - other[0]).to_degrees();
+            self.twist(-orient::diff(ang(old), ang(new)), m1, vp);
         }
         self.cursor = m1;
+    }
+
+    /// The fingers (or trackpad) turned the chart by `d`° about `at`: once
+    /// the twist counts, the chart turns with it and stops following.
+    fn twist(&mut self, d: f64, at: [f64; 2], vp: [f64; 2]) {
+        let Some(d) = self.twist.step(d).filter(|_| self.args.rotation.is_none() && !self.locked()) else { return };
+        if let Some(m) = self.mobile.as_mut() {
+            m.unfollow();
+        }
+        self.turned = true;
+        let before = self.cam.screen_to_world(at, vp);
+        self.rotator.turn_by(d);
+        self.cam.rot = self.rotator.shown;
+        let after = self.cam.screen_to_world(at, vp);
+        self.cam.center = [self.cam.center[0] + before[0] - after[0], self.cam.center[1] + before[1] - after[1]];
+    }
+
+    /// The phone layout's chart is locked against touches.
+    fn locked(&self) -> bool {
+        self.mobile.as_ref().is_some_and(|m| m.locked())
+    }
+
+    /// The twist is over: onto north if let go near it.
+    fn end_twist(&mut self) {
+        if std::mem::take(&mut self.twist).on {
+            self.rotator.release(self.started.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Where a touch gesture zooms: about `at`, or about the ship while
+    /// following it, so following keeps it where it was.
+    fn zoom_anchor(&self, at: [f64; 2], vp: [f64; 2]) -> [f64; 2] {
+        match (self.following, self.fix) {
+            (true, Some(f)) => self.cam.world_to_screen(lonlat_to_world(&self.scene, f.lon, f.lat), vp),
+            _ => at,
+        }
+    }
+
+    /// Zooms `levels` in (out if negative) about `at`, eased over
+    /// `ZOOM_ANIM`; on top of a zoom still under way.
+    fn zoom_by(&mut self, levels: f64, at: [f64; 2]) {
+        let from = self.cam.zoom();
+        let to = (self.zoom_anim.map_or(from, |a| a.to) + levels).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom_anim = Some(ZoomAnim { from, to, start: Instant::now(), anchor: at });
+        self.redraw();
+    }
+
+    /// Moves an eased zoom on (frames are asked for in `about_to_wait`).
+    fn animate_zoom(&mut self) {
+        let Some(a) = self.zoom_anim else { return };
+        let vp = self.logical_viewport();
+        let k = (a.start.elapsed().as_secs_f64() / ZOOM_ANIM).min(1.0);
+        let z = a.from + (a.to - a.from) * (1.0 - (1.0 - k).powi(3));
+        let anchor = self.zoom_anchor(a.anchor, vp);
+        self.cam.zoom_at(2f64.powf(z - self.cam.zoom()), anchor, vp);
+        if k >= 1.0 {
+            self.zoom_anim = None;
+        }
+    }
+
+    /// Does what a touch gesture on the chart asks for.
+    fn gesture(&mut self, a: Option<gesture::Action>, vp: [f64; 2]) {
+        use gesture::Action;
+        let Some(a) = a else { return };
+        match a {
+            Action::Pass | Action::Hold => return,
+            Action::SingleTap(at) => {
+                if let Some(m) = self.mobile.as_mut() {
+                    m.tap(at);
+                }
+            }
+            Action::LongPress(at) => {
+                let w = self.cam.screen_to_world(at, vp);
+                if let Some(m) = self.mobile.as_mut() {
+                    m.long_press(w);
+                    gps::haptic();
+                    // The finger no longer pans the chart.
+                    self.touches.clear();
+                    self.pan_samples.clear();
+                }
+            }
+            Action::DoubleTap(at) => self.zoom_by(1.0, at),
+            Action::TwoFingerTap(at) => self.zoom_by(-1.0, at),
+            Action::DragZoom { factor, anchor } => {
+                self.zoom_anim = None;
+                let at = self.zoom_anchor(anchor, vp);
+                self.cam.zoom_at(factor, at, vp);
+                let now = Instant::now();
+                self.zoom_anchor_at = anchor;
+                self.zoom_samples.push_back((now, self.cam.zoom()));
+                while self.zoom_samples.front().is_some_and(|s| now - s.0 > Duration::from_millis(100)) {
+                    self.zoom_samples.pop_front();
+                }
+            }
+        }
+        self.redraw();
     }
 
     fn dpr(&self) -> f64 {
         if let Some(d) = self.args.dpr {
             return d;
         }
-        self.renderer
-            .as_ref()
-            .and_then(|r| r.window.as_ref())
-            .map(|w| w.scale_factor())
-            .unwrap_or(1.0)
+        self.renderer.as_ref().and_then(|r| r.window.as_ref()).map(|w| w.scale_factor()).unwrap_or(1.0)
     }
 
     fn globals(&self) -> (Globals, [f32; 4]) {
-        let r = self.renderer.as_ref().unwrap();
+        let r = self.renderer();
         let dpr = self.dpr();
         let palette = match &*self.portrayal {
             #[cfg(feature = "s101")]
@@ -685,6 +893,11 @@ impl App {
                 zoom: self.cam.zoom() as f32,
                 dpr: dpr as f32,
                 night: if self.night { 1.0 } else { 0.0 },
+                rot: {
+                    let (s, c) = self.cam.rot.to_radians().sin_cos();
+                    [c as f32, s as f32]
+                },
+                _pad: [0.0; 2],
                 palette,
             },
             clear,
@@ -702,7 +915,7 @@ impl App {
 
     /// Logical size of the overscan cache: the window plus the margin.
     fn cache_viewport(&self) -> [f64; 2] {
-        let s = self.renderer.as_ref().unwrap().cache_size();
+        let s = self.renderer().cache_size();
         let dpr = self.dpr();
         [s[0] as f64 / dpr, s[1] as f64 / dpr]
     }
@@ -712,13 +925,12 @@ impl App {
     fn cache_offset(&self) -> Option<[i32; 2]> {
         let k = self.cache?;
         let scale = self.cam.scale * self.dpr();
-        if self.chart_dirty || k.scale != scale || k.night != self.night {
+        if self.chart_dirty || k.scale != scale || k.rot != self.cam.rot || k.night != self.night {
             return None;
         }
-        let d = [
-            ((self.cam.center[0] - k.center[0]) * scale).round(),
-            ((self.cam.center[1] - k.center[1]) * scale).round(),
-        ];
+        // The shift on screen (turned like the chart), in physical px.
+        let d = self.cam.to_screen_vec([self.cam.center[0] - k.center[0], self.cam.center[1] - k.center[1]]);
+        let d = [(d[0] * self.dpr()).round(), (d[1] * self.dpr()).round()];
         let m = OVERSCAN as f64;
         (d[0].abs() <= m && d[1].abs() <= m).then_some([d[0] as i32, d[1] as i32])
     }
@@ -726,9 +938,9 @@ impl App {
     fn plan(&mut self) -> FramePlan {
         let vp = self.cache_viewport();
         // Pad by a margin so wide lines/symbols at block edges aren't cut.
-        let pad = 40.0;
-        let a = self.cam.screen_to_world([-pad, -pad], vp);
-        let b = self.cam.screen_to_world([vp[0] + pad, vp[1] + pad], vp);
+        // With the chart turned, the turned rect's bounding box.
+        let r = self.cam.view_rect(vp, 40.0);
+        let (a, b) = ([r[0], r[1]], [r[2], r[3]]);
         // Fetch the blocks one view-width around too, for panning.
         let (w, h) = (b[0] - a[0], b[1] - a[1]);
         let view = [a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32];
@@ -746,26 +958,44 @@ impl App {
     /// put while the view pans within it.
     fn update_labels(&mut self) {
         let vp = self.cache_viewport();
-        let (c, s) = (self.cam.center, self.cam.scale);
+        let cam = self.cam;
         let zoom = self.cam.zoom() as f32;
         let project = move |p: [f32; 2]| {
-            [
-                ((p[0] as f64 - c[0]) * s + vp[0] / 2.0) as f32,
-                ((p[1] as f64 - c[1]) * s + vp[1] / 2.0) as f32,
-            ]
+            let s = cam.world_to_screen([p[0] as f64, p[1] as f64], vp);
+            [s[0] as f32, s[1] as f32]
         };
         let (lod, scene) = (&self.lod, &self.scene);
-        self.renderer.as_mut().unwrap().update_labels(
+        self.renderer.as_mut().expect(NO_RENDERER).update_labels(
             project,
             [vp[0] as f32, vp[1] as f32],
             zoom,
+            self.cam.rot.to_radians() as f32,
             |level, pos| lod.label_shown(scene, level, pos),
         );
+    }
+
+    /// Hide icons that would overlap more important ones, over the whole
+    /// cache like the labels.
+    fn update_icons(&mut self, plan: &FramePlan) {
+        // RUSTCPN_NO_DECLUTTER shows every icon (comparisons).
+        if debug::debug().no_declutter {
+            return;
+        }
+        let vp = self.cache_viewport();
+        let cam = self.cam;
+        let project = move |p: [f32; 2]| {
+            let s = cam.world_to_screen([p[0] as f64, p[1] as f64], vp);
+            [s[0] as f32, s[1] as f32]
+        };
+        let ranges: Vec<std::ops::Range<u32>> = plan.passes.iter().flat_map(|p| p.sprites.iter().cloned()).collect();
+        let zoom = self.cam.zoom() as f32;
+        self.renderer.as_mut().expect(NO_RENDERER).update_icons(&self.scene, &ranges, project, [vp[0] as f32, vp[1] as f32], zoom);
     }
 
     /// Runs one egui frame (building the panel and overlay) and keeps its
     /// output for painting. Headless runs pass the raw input themselves.
     fn run_ui(&mut self, raw: Option<egui::RawInput>) {
+        self.turn_chart();
         let Some(gui) = self.gui.as_mut() else { return };
         let window = self.renderer.as_ref().and_then(|r| r.window.clone());
         let raw = match (raw, gui.winit.as_mut(), window.as_ref()) {
@@ -773,21 +1003,37 @@ impl App {
             (None, Some(st), Some(w)) => st.take_egui_input(w),
             _ => return,
         };
-        let r = self.renderer.as_ref().unwrap();
+        let r = self.renderer.as_ref().expect(NO_RENDERER);
         let dpr = self.args.dpr.unwrap_or_else(|| window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0));
         let s = r.size();
         let vp = [s[0] as f64 / dpr, s[1] as f64 / dpr];
         let insets = Self::insets(window.as_deref(), dpr);
-        if std::env::var_os("RUSTCPN_DEBUG_SIZES").is_some() && self.ui_frames == 5 {
-            if let Some(w) = window.as_deref() {
-                eprintln!(
-                    "sizes: renderer {:?} dpr {dpr} vp {vp:?} inner {:?} outer {:?} pos {:?} insets {insets:?} egui screen {:?} ppp {}",
-                    s, w.inner_size(), w.outer_size(), w.inner_position(), raw.screen_rect, gui.ctx.pixels_per_point()
-                );
-            }
+        if debug::debug().sizes
+            && self.ui_frames == 5
+            && let Some(w) = window.as_deref()
+        {
+            eprintln!(
+                "sizes: renderer {:?} dpr {dpr} vp {vp:?} inner {:?} outer {:?} pos {:?} insets {insets:?} egui screen {:?} ppp {}",
+                s,
+                w.inner_size(),
+                w.outer_size(),
+                w.inner_position(),
+                raw.screen_rect,
+                gui.ctx.pixels_per_point()
+            );
         }
-        let mut view = ui::View { cam: &mut self.cam, scene: &self.scene, vp, night: &mut self.night };
+        let ship = self.fix.map(|f| lonlat_to_world(&self.scene, f.lon, f.lat));
+        let mut view = state::View {
+            ship,
+            cam: &mut self.cam,
+            scene: &self.scene,
+            vp,
+            night: &mut self.night,
+            symbols: &mut self.symbols,
+            following: self.following,
+        };
         let tools = &mut self.tools;
+        let orient = tools.orient;
         let (mobile, fix) = (&mut self.mobile, self.fix);
         // A camera move from the panel (search jump) is picked up by
         // cache_offset like any other.
@@ -799,6 +1045,16 @@ impl App {
         });
         let delay = gui.finish(out, window.as_deref());
         self.ui_frames += 1;
+        // The compass: a quick turn to north; either way a click on it also
+        // gives a chart turned by hand on a computer back to the mode.
+        if std::mem::take(&mut self.tools.north_now) {
+            self.rotator.to_north(self.started.elapsed().as_secs_f64());
+            self.turned = false;
+        }
+        if std::mem::take(&mut self.tools.follow_now) {
+            self.turned = false;
+        }
+        self.turned &= self.tools.orient == orient;
         // egui asks for follow-up frames after any input, e.g. six for one
         // scroll tick to animate its smooth scrolling. Each one would redraw
         // the whole chart, so only honour them when the panel can actually
@@ -812,7 +1068,8 @@ impl App {
             || ctx.is_pointer_over_area()
             || ctx.is_using_pointer()
             || ctx.wants_keyboard_input()
-            || self.tools.busy();
+            || self.tools.busy()
+            || self.tools.compass_hint.is_some();
         if !live {
             return;
         }
@@ -821,6 +1078,42 @@ impl App {
         if delay < Duration::from_secs(60) {
             self.next_repaint = Some(Instant::now() + delay);
         }
+    }
+
+    /// Turns the chart for this frame (before the UI lays out over it):
+    /// the compass choice, the course over ground, and on the phone while
+    /// navigating the leg being sailed. Held while a finger moves the chart.
+    fn turn_chart(&mut self) {
+        self.cam.rot = match self.args.rotation {
+            Some(r) => r.rem_euclid(360.0),
+            None => {
+                let f = self.fix;
+                // On the phone: the follow button. On a computer, which has
+                // none: a fix in the middle of the view, not turned by hand.
+                self.following = match &self.mobile {
+                    Some(m) => m.following(),
+                    None => {
+                        !self.turned
+                            && self.renderer.is_some()
+                            && f.is_some_and(|f| {
+                                let vp = self.logical_viewport();
+                                let p = self.cam.world_to_screen(lonlat_to_world(&self.scene, f.lon, f.lat), vp);
+                                (p[0] - vp[0] / 2.0).hypot(p[1] - vp[1] / 2.0) < vp[0].min(vp[1]) / 4.0
+                            })
+                    }
+                };
+                let input = orient::Input {
+                    mode: self.tools.orient,
+                    course: f.and_then(|f| f.course),
+                    speed: f.and_then(|f| f.speed),
+                    fix_time: f.map_or(0.0, |f| f.time),
+                    leg: self.mobile.as_ref().and_then(|m| m.leg),
+                    busy: !self.touches.is_empty() || self.drag.is_some() || self.fling.is_some(),
+                    follow: self.following,
+                };
+                self.rotator.update(self.started.elapsed().as_secs_f64(), &input)
+            }
+        };
     }
 
     /// The system's margins in logical px: the safe area on iOS, a phone's
@@ -858,18 +1151,56 @@ impl App {
         }
     }
 
+    /// The tap-drag zoom's speed when the finger lifts carries it on.
+    fn start_zoom_fling(&mut self) {
+        let samples = std::mem::take(&mut self.zoom_samples);
+        let (Some(a), Some(b)) = (samples.front(), samples.back()) else { return };
+        let dt = (b.0 - a.0).as_secs_f64();
+        // Lifted after holding still: no momentum.
+        if dt < 0.01 || b.0.elapsed() > Duration::from_millis(60) {
+            return;
+        }
+        let v = (b.1 - a.1) / dt;
+        if v.abs() > 0.5 {
+            self.zoom_fling = Some((v, Instant::now()));
+        }
+    }
+
+    /// Carries a tap-drag zoom on, slowing like the pan glide, until it
+    /// stops or reaches the zoom limits.
+    fn zoom_glide(&mut self) {
+        if self.locked() {
+            self.zoom_fling = None;
+        }
+        let Some((v, last)) = self.zoom_fling else { return };
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f64().min(0.1);
+        let decay = ZOOM_DECELERATION.powf(dt * 1000.0);
+        let k = if decay < 1.0 { (decay - 1.0) / (1000.0 * ZOOM_DECELERATION.ln()) } else { dt };
+        let vp = self.logical_viewport();
+        let from = self.cam.zoom();
+        let to = (from + v * k).clamp(MIN_ZOOM, MAX_ZOOM);
+        let at = self.zoom_anchor(self.zoom_anchor_at, vp);
+        self.cam.zoom_at(2f64.powf(to - from), at, vp);
+        let v = v * decay;
+        self.zoom_fling = (v.abs() > 0.05 && to > MIN_ZOOM && to < MAX_ZOOM).then_some((v, now));
+        self.redraw();
+    }
+
     /// Moves a gliding chart on and slows it down the way UIKit scroll views
     /// do, by a fixed factor per millisecond (`DECELERATION`); asks for the
     /// next frame until it stops.
     fn glide(&mut self) {
+        if self.locked() {
+            self.fling = None;
+        }
         let Some((mut v, last)) = self.fling else { return };
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().min(0.1);
         let decay = DECELERATION.powf(dt * 1000.0);
         // Distance covered while the speed decays over dt.
         let k = if decay < 1.0 { (decay - 1.0) / (1000.0 * DECELERATION.ln()) } else { dt };
-        self.cam.center[0] -= v[0] * k / self.cam.scale;
-        self.cam.center[1] -= v[1] * k / self.cam.scale;
+        self.cam.pan([v[0] * k, v[1] * k]);
         v = [v[0] * decay, v[1] * decay];
         if v[0].hypot(v[1]) < 15.0 {
             self.fling = None;
@@ -931,8 +1262,16 @@ impl App {
         GpuOptions { msaa: self.args.msaa.unwrap_or(o.msaa), ..o }
     }
 
+    /// The renderer. It exists from `resumed` (or the start of a
+    /// screenshot) on, and nothing that needs it runs before. (Where the
+    /// borrow must stay on the field, `self.renderer` is used with the same
+    /// `expect`.)
+    fn renderer(&self) -> &Renderer {
+        self.renderer.as_ref().expect(NO_RENDERER)
+    }
+
     fn set_renderer(&mut self, r: Renderer) {
-        self.tools.gpu = ui::GpuStatus {
+        self.tools.gpu = state::GpuStatus {
             name: r.adapter_name().to_string(),
             msaa_counts: r.msaa_counts().to_vec(),
             started_high_performance: self.tools.gpu_opts.high_performance,
@@ -946,7 +1285,7 @@ impl App {
         // Anti-aliasing changed in the Settings window.
         if self.tools.gpu_opts.msaa != self.applied_msaa {
             self.applied_msaa = self.tools.gpu_opts.msaa;
-            self.tools.gpu.active_msaa = self.renderer.as_mut().unwrap().set_msaa(self.applied_msaa);
+            self.tools.gpu.active_msaa = self.renderer.as_mut().expect(NO_RENDERER).set_msaa(self.applied_msaa);
             self.chart_dirty = true;
         }
         let tp = Instant::now();
@@ -957,15 +1296,16 @@ impl App {
             self.update_lod();
             let plan = self.plan();
             self.update_labels();
+            self.update_icons(&plan);
             let (g, clear) = self.globals();
             Some((g, clear, plan))
         } else {
             None
         };
-        let key = CacheKey { center: self.cam.center, scale: self.cam.scale * self.dpr(), night: self.night };
+        let key = CacheKey { center: self.cam.center, scale: self.cam.scale * self.dpr(), rot: self.cam.rot, night: self.night };
         self.prep_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let mut ov_ms = 0.0;
-        let r = self.renderer.as_mut().unwrap();
+        let r = self.renderer.as_mut().expect(NO_RENDERER);
         let size = r.size();
         let size = [size[0] as u32, size[1] as u32];
         let mut gui = self.gui.as_mut();
@@ -1062,12 +1402,10 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let (path, opt, cfg, waker) =
-            (self.charts[chart].clone(), self.styles[style].clone(), self.pcfg.clone(), self.tools.waker.clone());
+        let (path, opt, cfg, waker) = (self.charts[chart].clone(), self.styles[style].clone(), self.pcfg.clone(), self.tools.waker.clone());
         std::thread::spawn(move || {
-            let r = portrayal_for(&cfg, &opt, &path).and_then(|(portrayal, sprite_src)| {
-                Ok(Reloaded { chart: load_chart(&path, &portrayal)?, portrayal, sprite_src })
-            });
+            let r = portrayal_for(&cfg, &opt, &path)
+                .and_then(|(portrayal, sprite_src)| Ok(Reloaded { chart: load_chart(&path, &portrayal)?, portrayal, sprite_src }));
             let _ = tx.send(r);
             if let Some(w) = waker {
                 w();
@@ -1107,17 +1445,18 @@ impl App {
                 return;
             }
         };
-        if let Some(rd) = self.renderer.as_mut() {
-            if let Err(e) = rd.set_sprites(&r.sprite_src).and_then(|_| rd.set_scene(&r.chart.scene)) {
-                eprintln!("could not show {what}: {e:#}");
-                self.tools.chart_error = Some(format!("Could not show {what}: {e:#}"));
-                self.redraw();
-                return;
-            }
+        if let Some(rd) = self.renderer.as_mut()
+            && let Err(e) = rd.set_sprites(&r.sprite_src).and_then(|_| rd.set_scene(&r.chart.scene))
+        {
+            eprintln!("could not show {what}: {e:#}");
+            self.tools.chart_error = Some(format!("Could not show {what}: {e:#}"));
+            self.redraw();
+            return;
         }
         let l = r.chart;
         self.portrayal = Arc::new(r.portrayal);
         self.sprite_src = r.sprite_src;
+        self.symbols = identify::Symbols::new(self.portrayal.clone(), self.sprite_src.dir());
         let (lon, lat) = self.scene.to_lonlat(self.cam.center);
         let zoom = self.cam.zoom();
         self.tools.set_data(l.index, l.depth, l.scene.proj());
@@ -1189,7 +1528,7 @@ impl ApplicationHandler<()> for App {
             self.sprite_src.clone(),
             self.gpu_opts(),
         ))
-            .expect("renderer");
+        .expect("renderer");
         if !self.args.no_ui {
             self.gui = Some(ui::Gui::new(r.device(), r.format(), Some(&window)));
         }
@@ -1202,6 +1541,11 @@ impl ApplicationHandler<()> for App {
         self.fit(vp);
         self.set_title();
         self.redraw();
+    }
+
+    /// iOS is low on memory: give back the route planner's depth tiles.
+    fn memory_warning(&mut self, _el: &ActiveEventLoop) {
+        self.tools.release_grid();
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, _: ()) {
@@ -1230,25 +1574,25 @@ impl ApplicationHandler<()> for App {
             self.next_repaint = None;
             self.redraw();
         }
-        if let Some((_, at)) = self.press.filter(|(t, _)| now - *t >= LONG_PRESS) {
-            self.press = None;
-            let w = self.cam.screen_to_world(at, self.logical_viewport());
-            if let Some(m) = self.mobile.as_mut() {
-                m.long_press(w);
-                gps::haptic();
-                // The finger no longer pans the chart.
-                self.touches.clear();
-                self.pan_samples.clear();
-                self.redraw();
-            }
+        // A tap that saw no second one, or a finger held still.
+        self.gesture.set_locked(self.locked());
+        if self.renderer.is_some() {
+            let a = self.gesture.poll(self.started.elapsed().as_secs_f64());
+            self.gesture(a, self.logical_viewport());
         }
         // A gliding chart gets its next frame from here: on iOS a redraw
         // asked for while drawing is lost.
         let settling = self.mobile.as_ref().is_some_and(|m| m.animating());
+        // A GPS warning's "… ago": once a second.
+        if self.mobile.as_ref().is_some_and(|m| m.gps_alert()) && self.next_repaint.is_none() {
+            self.next_repaint = Some(now + Duration::from_secs(1));
+        }
         // A pulsing warning: about 20 frames a second is plenty.
         if self.mobile.as_ref().is_some_and(|m| m.pulsing()) && self.next_repaint.is_none() {
             self.next_repaint = Some(now + Duration::from_millis(50));
         }
+        // The chart turning (course up, leg up) or zooming wants frames too.
+        let settling = settling || self.rotator.turning() || self.zoom_anim.is_some() || self.zoom_fling.is_some();
         if self.fling.is_some() || settling {
             self.redraw();
         }
@@ -1257,8 +1601,8 @@ impl ApplicationHandler<()> for App {
         if self.fling.is_some() || settling {
             wake = soonest(wake, now + Duration::from_millis(8));
         }
-        if let Some((t, _)) = self.press {
-            wake = soonest(wake, t + LONG_PRESS);
+        if let Some(t) = self.gesture.deadline() {
+            wake = soonest(wake, self.started + Duration::from_secs_f64(t.max(0.0)));
         }
         if self.gps.is_some() {
             // Look for a new fix twice a second.
@@ -1278,9 +1622,10 @@ impl ApplicationHandler<()> for App {
         if let (Some(gui), Some(w)) = (self.gui.as_mut(), self.renderer.as_ref().and_then(|r| r.window.clone())) {
             // Scroll and pinch over the chart are not for egui (feeding them
             // starts its smooth-scroll animation and extra frames).
-            let chart_only = matches!(ev, WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. })
-                && !self.pointer_over_ui
-                && !gui.ctx.is_using_pointer();
+            let chart_only =
+                matches!(ev, WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } | WindowEvent::RotationGesture { .. })
+                    && !self.pointer_over_ui
+                    && !gui.ctx.is_using_pointer();
             if let (Some(st), false) = (gui.winit.as_mut(), chart_only) {
                 let r = st.on_window_event(&w, &ev);
                 taken = r.consumed;
@@ -1292,8 +1637,7 @@ impl ApplicationHandler<()> for App {
                 if let WindowEvent::CursorMoved { position, .. } = &ev {
                     let ppp = gui.ctx.pixels_per_point() as f64;
                     let p = egui::pos2((position.x / ppp) as f32, (position.y / ppp) as f32);
-                    let over = gui.ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
-                        || gui.ctx.is_using_pointer();
+                    let over = gui.ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background) || gui.ctx.is_using_pointer();
                     repaint &= over || self.pointer_over_ui;
                     self.pointer_over_ui = over;
                 }
@@ -1304,20 +1648,23 @@ impl ApplicationHandler<()> for App {
                     self.input_at = Some(Instant::now());
                 }
             }
-            if matches!(ev, WindowEvent::PinchGesture { .. }) {
+            if matches!(ev, WindowEvent::PinchGesture { .. } | WindowEvent::RotationGesture { .. }) {
                 taken = gui.ctx.is_pointer_over_area();
             }
         }
         // The iPhone keyboard's Return comes as a newline character, which
         // egui drops: tell the phone layout, to stop editing.
-        if let (WindowEvent::KeyboardInput { event, .. }, Some(m)) = (&ev, self.mobile.as_mut()) {
-            if event.state == ElementState::Pressed && matches!(event.logical_key.as_ref(), Key::Character("\n" | "\r")) {
-                m.typed_return();
-                self.next_repaint = Some(Instant::now());
-            }
+        if let (WindowEvent::KeyboardInput { event, .. }, Some(m)) = (&ev, self.mobile.as_mut())
+            && event.state == ElementState::Pressed
+            && matches!(event.logical_key.as_ref(), Key::Character("\n" | "\r"))
+        {
+            m.typed_return();
+            self.next_repaint = Some(Instant::now());
         }
         match ev {
             WindowEvent::CloseRequested => el.exit(),
+            // On iOS: the app went to the background.
+            WindowEvent::Occluded(true) if cfg!(target_os = "ios") => self.tools.release_grid(),
             WindowEvent::Resized(s) => {
                 if let Some(r) = self.renderer.as_mut() {
                     r.resize(s.width, s.height);
@@ -1326,10 +1673,10 @@ impl ApplicationHandler<()> for App {
                 changed = true;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(r) = self.renderer.as_mut() {
-                    if let Err(e) = r.set_dpr(&self.scene.labels, scale_factor as f32) {
-                        eprintln!("text: {e}");
-                    }
+                if let Some(r) = self.renderer.as_mut()
+                    && let Err(e) = r.set_dpr(&self.scene.labels, scale_factor as f32)
+                {
+                    eprintln!("text: {e}");
                 }
                 self.chart_dirty = true;
                 changed = true;
@@ -1337,12 +1684,11 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let dpr = self.dpr();
                 let p = [position.x / dpr, position.y / dpr];
-                if let Some(d) = self.drag {
+                if let Some(d) = self.drag.filter(|_| !self.locked()) {
                     if let Some(m) = self.mobile.as_mut() {
-                        m.follow = false;
+                        m.unfollow();
                     }
-                    self.cam.center[0] -= (p[0] - d[0]) / self.cam.scale;
-                    self.cam.center[1] -= (p[1] - d[1]) / self.cam.scale;
+                    self.cam.pan([p[0] - d[0], p[1] - d[1]]);
                     self.drag = Some(p);
                     changed = true;
                 }
@@ -1351,16 +1697,30 @@ impl ApplicationHandler<()> for App {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 // Windows may also send mouse events for the first finger;
                 // while touching, those are left to the touch code.
-                self.drag = (state == ElementState::Pressed && !taken && self.touches.is_empty()).then_some(self.cursor);
+                self.drag = (state == ElementState::Pressed && !taken && self.touches.is_empty() && !self.locked()).then_some(self.cursor);
                 if self.drag.is_some() {
                     self.tools.close_menu();
                     self.redraw();
+                }
+                // A click that did not pan opens a saved place or charted
+                // object, or closes a sheet, as a tap does.
+                match state {
+                    ElementState::Pressed => self.click_at = (!taken && self.touches.is_empty()).then_some(self.cursor),
+                    ElementState::Released => {
+                        if let (Some(c), Some(m)) = (self.click_at.take(), self.mobile.as_mut())
+                            && !taken
+                            && (c[0] - self.cursor[0]).hypot(c[1] - self.cursor[1]) < 5.0
+                        {
+                            m.tap(self.cursor);
+                            self.redraw();
+                        }
+                    }
                 }
             }
             // A right click stands in for a long press on the phone layout.
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if !taken && self.mobile.is_some() => {
                 let w = self.cam.screen_to_world(self.cursor, vp);
-                self.mobile.as_mut().unwrap().long_press(w);
+                self.mobile.as_mut().expect("guarded by the match arm").long_press(w);
                 self.redraw();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if !taken => {
@@ -1368,7 +1728,17 @@ impl ApplicationHandler<()> for App {
                 self.tools.open_menu(self.cursor, w);
                 self.redraw();
             }
+            // Locked: the chart ignores every touch (the buttons and panels
+            // are egui's).
+            WindowEvent::Touch(_) if self.locked() => {
+                self.touches.clear();
+                self.gesture.set_locked(true);
+                self.pan_samples.clear();
+                self.end_twist();
+            }
             WindowEvent::Touch(t) => {
+                self.gesture.set_locked(false);
+                let now = self.started.elapsed().as_secs_f64();
                 let dpr = self.dpr();
                 let p = [t.location.x / dpr, t.location.y / dpr];
                 let i = self.touches.iter().position(|&(id, _)| id == t.id);
@@ -1377,13 +1747,18 @@ impl ApplicationHandler<()> for App {
                     (TouchPhase::Started, None) if !taken && self.touches.len() < 2 => {
                         // A touch catches the gliding chart.
                         self.fling = None;
+                        self.zoom_fling = None;
+                        self.zoom_samples.clear();
                         self.pan_samples.clear();
                         if self.touches.is_empty() {
                             self.pan_samples.push_back((Instant::now(), p));
-                            self.press = Some((Instant::now(), p));
                         } else {
-                            self.press = None;
+                            self.twist = orient::Twist::default();
                         }
+                        // A touch far from (or late after) a waiting tap
+                        // lets that tap through.
+                        let a = self.gesture.down(t.id, p, now);
+                        self.gesture(a, vp);
                         self.touches.push((t.id, p));
                         self.drag = None;
                         self.cursor = p;
@@ -1392,45 +1767,54 @@ impl ApplicationHandler<()> for App {
                     }
                     (TouchPhase::Moved, Some(i)) => {
                         let old = self.touches[i].1;
-                        // Dragging the chart stops following the ship.
-                        if let (Some(m), 1) = (self.mobile.as_mut(), self.touches.len()) {
-                            m.follow &= old == p;
-                        }
                         self.touches[i].1 = p;
-                        if self.press.is_some_and(|(_, at)| (p[0] - at[0]).hypot(p[1] - at[1]) > 10.0) {
-                            self.press = None;
-                        }
-                        self.touch_moved(i, old, vp);
-                        if self.touches.len() == 1 {
-                            let now = Instant::now();
-                            self.pan_samples.push_back((now, p));
-                            while self.pan_samples.front().is_some_and(|s| now - s.0 > Duration::from_millis(100)) {
-                                self.pan_samples.pop_front();
-                            }
-                        } else {
-                            // No glide after a pinch.
+                        let a = self.gesture.moved(t.id, p, now);
+                        if a != gesture::Action::Pass {
+                            // Tap-drag zoom, or a finger that may yet tap.
                             self.pan_samples.clear();
+                            self.gesture(Some(a), vp);
+                        } else {
+                            if old != p {
+                                self.zoom_anim = None;
+                                // Dragging the chart stops following the ship.
+                                if let (Some(m), 1) = (self.mobile.as_mut(), self.touches.len()) {
+                                    m.unfollow();
+                                }
+                            }
+                            self.touch_moved(i, old, vp);
+                            if self.touches.len() == 1 {
+                                let now = Instant::now();
+                                self.pan_samples.push_back((now, p));
+                                while self.pan_samples.front().is_some_and(|s| now - s.0 > Duration::from_millis(100)) {
+                                    self.pan_samples.pop_front();
+                                }
+                            } else {
+                                // No glide after a pinch.
+                                self.pan_samples.clear();
+                            }
                         }
                         changed = true;
                     }
-                    (TouchPhase::Ended | TouchPhase::Cancelled, Some(i)) => {
-                        self.touches.remove(i);
-                        // A finger lifted where it went down, quickly: a tap.
-                        if let Some((_, at)) = self.press.take().filter(|_| t.phase == TouchPhase::Ended && self.touches.is_empty()) {
-                            if let Some(m) = self.mobile.as_mut() {
-                                m.tap(at);
-                                changed = true;
+                    (TouchPhase::Ended | TouchPhase::Cancelled, i) => {
+                        // Also for a finger a long press took off the chart.
+                        let a = self.gesture.up(t.id, now, t.phase == TouchPhase::Cancelled);
+                        if let Some(i) = i {
+                            self.touches.remove(i);
+                            self.end_twist();
+                            if self.touches.is_empty() && t.phase == TouchPhase::Ended {
+                                self.start_fling();
+                                self.start_zoom_fling();
+                                changed |= self.fling.is_some() || self.zoom_fling.is_some();
                             }
                         }
-                        if self.touches.is_empty() && t.phase == TouchPhase::Ended {
-                            self.start_fling();
-                            changed |= self.fling.is_some();
-                        }
+                        changed |= a.is_some();
+                        self.gesture(a, vp);
                     }
                     _ => {}
                 }
             }
             _ if taken => {}
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } | WindowEvent::RotationGesture { .. } if self.locked() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let f = match delta {
                     MouseScrollDelta::LineDelta(_, y) => 1.25f64.powf(y as f64),
@@ -1443,17 +1827,30 @@ impl ApplicationHandler<()> for App {
                 self.cam.zoom_at(1.0 + delta, self.cursor, vp);
                 changed = true;
             }
+            // Trackpad rotation (macOS; positive is anticlockwise, which
+            // raises the bearing at the top).
+            WindowEvent::RotationGesture { delta, phase, .. } => {
+                if phase == TouchPhase::Started {
+                    self.twist = orient::Twist::default();
+                }
+                self.twist(delta as f64, self.cursor, vp);
+                if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.end_twist();
+                }
+                changed = true;
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let step = 100.0 / self.cam.scale;
+                let step = 100.0;
                 let mid = [vp[0] / 2.0, vp[1] / 2.0];
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => self.tools.close_menu(),
-                    Key::Named(NamedKey::ArrowLeft) => self.cam.center[0] -= step,
-                    Key::Named(NamedKey::ArrowRight) => self.cam.center[0] += step,
-                    Key::Named(NamedKey::ArrowUp) => self.cam.center[1] -= step,
-                    Key::Named(NamedKey::ArrowDown) => self.cam.center[1] += step,
-                    Key::Character("+") | Key::Character("=") => self.cam.zoom_at(2.0, mid, vp),
-                    Key::Character("-") => self.cam.zoom_at(0.5, mid, vp),
+                    // Along the screen, also with the chart turned.
+                    Key::Named(NamedKey::ArrowLeft) => self.cam.pan([step, 0.0]),
+                    Key::Named(NamedKey::ArrowRight) => self.cam.pan([-step, 0.0]),
+                    Key::Named(NamedKey::ArrowUp) => self.cam.pan([0.0, step]),
+                    Key::Named(NamedKey::ArrowDown) => self.cam.pan([0.0, -step]),
+                    Key::Character("+") | Key::Character("=") => self.zoom_by(1.0, mid),
+                    Key::Character("-") => self.zoom_by(-1.0, mid),
                     Key::Character("n") | Key::Character("N") => self.night = !self.night,
                     Key::Character("c") | Key::Character("C") => {
                         self.tools.next_chart();
@@ -1472,6 +1869,14 @@ impl ApplicationHandler<()> for App {
             }
             WindowEvent::RedrawRequested => {
                 self.glide();
+                self.zoom_glide();
+                // The + / − buttons: the same eased zoom as a double tap.
+                let levels = std::mem::take(&mut self.tools.zoom_now);
+                if levels != 0.0 {
+                    let vp = self.logical_viewport();
+                    self.zoom_by(levels, [vp[0] / 2.0, vp[1] / 2.0]);
+                }
+                self.animate_zoom();
                 let t = Instant::now();
                 self.run_ui(None);
                 self.ui_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1489,17 +1894,23 @@ impl ApplicationHandler<()> for App {
                     eprintln!("render: {e}");
                 }
                 if let Some(n) = self.args.bench {
-                    let rt = self.renderer.as_ref().unwrap().timings;
+                    let rt = self.renderer().timings;
                     // The encode time includes the overlay; split it out.
                     self.bench.push([self.ui_ms, self.prep_ms, rt[0], rt[1] - self.overlay_ms, self.overlay_ms, rt[2]]);
                     if self.bench.len() >= n + 30 {
                         print_bench(&self.bench[30..], self.gui.is_some());
-                        let r = self.renderer.as_ref().unwrap();
-                        println!("  chart drawn into cache {} times in {} frames, MSAA {}x on {}", self.chart_draws, self.bench.len(), r.msaa(), r.adapter_name());
+                        let r = self.renderer();
+                        println!(
+                            "  chart drawn into cache {} times in {} frames, MSAA {}x on {}",
+                            self.chart_draws,
+                            self.bench.len(),
+                            r.msaa(),
+                            r.adapter_name()
+                        );
                         el.exit();
                     } else {
                         // Pan a few pixels per frame, as when dragging.
-                        self.cam.center[0] += 3.0 / self.cam.scale;
+                        self.cam.pan([-3.0, 0.0]);
                         self.redraw();
                     }
                 }
@@ -1563,11 +1974,7 @@ fn main() {
         eprintln!("Error: {e:#}");
         // Started from Explorer, there is no console to read that in.
         #[cfg(all(windows, not(debug_assertions)))]
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("RustCPN")
-            .set_description(format!("{e:#}"))
-            .show();
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("RustCPN").set_description(format!("{e:#}")).show();
         std::process::exit(1);
     }
 }
@@ -1576,9 +1983,11 @@ fn main() {
 /// terminal, print to that one (`fetch`, `--screenshot`, `--help`, errors).
 #[cfg(windows)]
 fn attach_console() {
-    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // Fails harmlessly when started from Explorer, or when there already is
     // a console (debug builds).
+    // SAFETY: AttachConsole takes a process id by value and touches no
+    // memory of ours; failure is reported by its return value, ignored here.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
@@ -1592,36 +2001,38 @@ fn ask_charts_folder(tried: Option<&Path>) -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "ios"))]
     {
-    let what = "Choose the folder with your charts: .mbtiles files or tile folders. You can change it later under Settings.";
-    let msg = match tried {
-        Some(d) => format!("There are no charts in {}.\n\n{what}", d.display()),
-        None => format!("No charts found.\n\n{what}"),
-    };
-    let r = rfd::MessageDialog::new()
-        .set_title("RustCPN")
-        .set_description(msg)
-        .set_buttons(rfd::MessageButtons::OkCancel)
-        .show();
-    if r != rfd::MessageDialogResult::Ok {
-        return None;
-    }
-    rfd::FileDialog::new().set_title("Charts folder").pick_folder()
+        let what = "Choose the folder with your charts: .mbtiles files or tile folders. You can change it later under Settings.";
+        let msg = match tried {
+            Some(d) => format!("There are no charts in {}.\n\n{what}", d.display()),
+            None => format!("No charts found.\n\n{what}"),
+        };
+        let r = rfd::MessageDialog::new().set_title("RustCPN").set_description(msg).set_buttons(rfd::MessageButtons::OkCancel).show();
+        if r != rfd::MessageDialogResult::Ok {
+            return None;
+        }
+        rfd::FileDialog::new().set_title("Charts folder").pick_folder()
     }
 }
 
-fn run() -> anyhow::Result<()> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().is_some_and(|a| a == "fetch") {
-        return osm::run_cli(&argv[1..]);
-    }
-    let args = parse_args()?;
+/// The charts found and the one to open (with the folders from the
+/// settings), from the command line, the settings, or a folder asked for.
+struct Charts {
+    charts: Vec<PathBuf>,
+    chart: usize,
+    path: PathBuf,
+    charts_dir: Option<PathBuf>,
+    styles_dir: Option<PathBuf>,
+}
+
+/// Finds the charts and picks the one to open. None: no folder chosen.
+fn choose_chart(args: &Args) -> anyhow::Result<Option<Charts>> {
     // Folders from the settings (not for headless runs, whose output should
     // not depend on what was saved). With no charts, ask in the window.
-    let (mut charts_dir, styles_dir) = if args.screenshot.is_none() { ui::saved_folders() } else { (None, None) };
+    let (mut charts_dir, styles_dir) = if args.screenshot.is_none() { persist::saved_folders() } else { (None, None) };
     let mut charts = find_charts(args.dir.as_deref(), charts_dir.as_deref());
     let mut tried = None;
     while charts.is_empty() && args.screenshot.is_none() {
-        let Some(d) = ask_charts_folder(tried.as_deref()) else { return Ok(()) };
+        let Some(d) = ask_charts_folder(tried.as_deref()) else { return Ok(None) };
         charts = find_charts(args.dir.as_deref(), Some(&d));
         charts_dir = Some(d.clone());
         tried = Some(d);
@@ -1635,18 +2046,17 @@ fn run() -> anyhow::Result<()> {
     let Some(path) = charts.get(chart).cloned() else {
         anyhow::bail!("no charts in data/: pass a tile directory ({{z}}/{{x}}/{{y}}.mvt) or an .mbtiles file");
     };
-    let pcfg = PortrayalCfg {
-        #[cfg(feature = "s101")]
-        s101_dir: args.s101.clone(),
-        #[cfg(feature = "s101")]
-        safety_contour: args.min_depth.unwrap_or(3.0),
-        style: args.style.clone(),
-        sprites: args.sprites.clone(),
-        styles_dir: styles_dir.clone(),
-        #[cfg(feature = "s101")]
-        s101: Default::default(),
-    };
-    let style_list = style_opts(&pcfg, &path);
+    Ok(Some(Charts { charts, chart, path, charts_dir, styles_dir }))
+}
+
+/// The style to start with and its portrayal: --portrayal, else the one
+/// used last, else the chart's own, falling back when one fails to load.
+fn choose_style(
+    args: &Args,
+    pcfg: &PortrayalCfg,
+    style_list: &[StyleOpt],
+    path: &Path,
+) -> anyhow::Result<(usize, scene::Portrayal, render::SpriteSource)> {
     // --portrayal, else the style used last (in the window), else the
     // chart's own Mapbox GL style. S-101 is opt-in: its rules take a while to load.
     // --style alone means that Mapbox GL style.
@@ -1662,7 +2072,7 @@ fn run() -> anyhow::Result<()> {
     };
     // Fall back S-101 → the chart's Mapbox GL style → Basic.
     let (portrayal, sprite_src) = loop {
-        match portrayal_for(&pcfg, &style_list[style], &path) {
+        match portrayal_for(pcfg, &style_list[style], path) {
             Ok(p) => break p,
             Err(e) => {
                 let next = match style_list[style] {
@@ -1676,16 +2086,11 @@ fn run() -> anyhow::Result<()> {
             }
         }
     };
-    let Loaded { scene, index, depth } = load_chart(&path, &portrayal)?;
-    // Saved settings apply in the window, not to headless screenshots.
-    let mut tools = ui::Tools::new(index, depth, scene.proj(), args.screenshot.is_none());
-    tools.debug_grid = args.grid;
-    tools.charts_dir = charts_dir;
-    tools.styles_dir = styles_dir;
-    tools.charts = charts.iter().map(|p| chart_name(p)).collect();
-    tools.chart_sel = chart;
-    tools.styles = style_list.iter().map(StyleOpt::label).collect();
-    tools.style_sel = style;
+    Ok((style, portrayal, sprite_src))
+}
+
+/// The routing and panel options from the command line.
+fn apply_tool_args(tools: &mut state::Tools, args: &Args) -> anyhow::Result<()> {
     if args.shortest {
         tools.set_shore(0.0);
         tools.set_fairway_pref(0.0);
@@ -1719,20 +2124,151 @@ fn run() -> anyhow::Result<()> {
     if let Some(t) = &args.tab {
         anyhow::ensure!(tools.set_tab(t), "--tab: expected route or saved, not {t}");
     }
+    Ok(())
+}
+
+/// RUSTCPN_DEBUG_IDENTIFY=LON,LAT: prints the chart objects at a point.
+fn print_identify(scene: &Scene) -> anyhow::Result<()> {
+    if let Some((lo, la)) = debug::debug().identify.as_deref().and_then(|v| v.split_once(',')) {
+        let w = lonlat_to_world(scene, lo.parse()?, la.parse()?);
+        for i in identify::describe_hits(&scene.source.features_at(w, 120.0), None) {
+            eprintln!("{}{} | {}", i.title, i.name.map(|n| format!(" \"{n}\"")).unwrap_or_default(), i.lines.join(" | "));
+        }
+    }
+    Ok(())
+}
+
+impl App {
+    /// A headless run: draws one frame (after any chart switch asked for)
+    /// into a PNG.
+    fn screenshot(&mut self, out: &Path) -> anyhow::Result<()> {
+        let d = self.args.dpr.unwrap_or(1.0);
+        let phys = ((self.args.size.0 as f64 * d) as u32, (self.args.size.1 as f64 * d) as u32);
+        let r = pollster::block_on(Renderer::new(None, phys, d as f32, &self.scene, self.sprite_src.clone(), self.gpu_opts()))?;
+        if !self.args.no_ui {
+            self.gui = Some(ui::Gui::new(r.device(), r.format(), None));
+            self.tools.no_persist();
+        }
+        self.set_renderer(r);
+        self.start_streaming();
+        let vp = self.logical_viewport();
+        self.fit(vp);
+        if let Some((a, b)) = self.pending_route.take() {
+            self.tools.set_route(a, b);
+            if let Some(t) = self.tools.route_summary() {
+                eprintln!("{t}");
+            }
+        }
+        if self.args.switch_to.is_some() || self.args.switch_style.is_some() {
+            let chart = match &self.args.switch_to {
+                Some(n) => self
+                    .charts
+                    .iter()
+                    .position(|p| chart_name(p) == *n)
+                    .ok_or_else(|| anyhow::anyhow!("--switch-to: no chart named {n}"))?,
+                None => self.chart,
+            };
+            let style = match &self.args.switch_style {
+                Some(n) => self
+                    .styles
+                    .iter()
+                    .position(|o| o.key() == *n || o.label() == *n)
+                    .ok_or_else(|| anyhow::anyhow!("--switch-style: no style named {n}"))?,
+                None => self.style,
+            };
+            self.reload(chart, style);
+            while self.loading.is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+                self.poll_chart();
+            }
+            if let Some(e) = &self.tools.chart_error {
+                anyhow::bail!("{e}");
+            }
+            eprintln!("switched to {} · {}", chart_name(&self.charts[self.chart]), self.styles[self.style].label());
+            if let Some(t) = self.tools.route_summary() {
+                eprintln!("after switch: {t}");
+            }
+        }
+        let t = Instant::now();
+        // egui lays windows out over a couple of frames and fades them in;
+        // run enough simulated frames for both to settle.
+        for i in 0..30 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp[0] as f32, vp[1] as f32))),
+                time: Some(i as f64 / 30.0),
+                predicted_dt: 1.0 / 30.0,
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(d as f32);
+            self.run_ui(Some(raw));
+        }
+        self.load_view_now();
+        self.draw(Some(out))?;
+        eprintln!(
+            "wrote {} ({:.1} ms) at z{:.1}: tiles z{}, {} blocks drawn",
+            out.display(),
+            t.elapsed().as_secs_f64() * 1000.0,
+            self.cam.zoom(),
+            self.stats.0,
+            self.stats.1
+        );
+        Ok(())
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|a| a == "fetch") {
+        return osm::run_cli(&argv[1..]);
+    }
+    let args = parse_args()?;
+    let Some(Charts { charts, chart, path, charts_dir, styles_dir }) = choose_chart(&args)? else { return Ok(()) };
+    let pcfg = PortrayalCfg {
+        #[cfg(feature = "s101")]
+        s101_dir: args.s101.clone(),
+        #[cfg(feature = "s101")]
+        safety_contour: args.min_depth.unwrap_or(3.0),
+        style: args.style.clone(),
+        sprites: args.sprites.clone(),
+        styles_dir: styles_dir.clone(),
+        #[cfg(feature = "s101")]
+        s101: Default::default(),
+    };
+    let style_list = style_opts(&pcfg, &path);
+    let (style, portrayal, sprite_src) = choose_style(&args, &pcfg, &style_list, &path)?;
+    let Loaded { scene, index, depth } = load_chart(&path, &portrayal)?;
+    // Saved settings apply in the window, not to headless screenshots.
+    let mut tools = state::Tools::new(index, depth, scene.proj(), args.screenshot.is_none());
+    tools.debug_grid = args.grid;
+    tools.charts_dir = charts_dir;
+    tools.styles_dir = styles_dir;
+    tools.charts = charts.iter().map(|p| chart_name(p)).collect();
+    tools.chart_sel = chart;
+    tools.styles = style_list.iter().map(StyleOpt::label).collect();
+    tools.style_sel = style;
+    apply_tool_args(&mut tools, &args)?;
+    print_identify(&scene)?;
     let data_zoom = scene.zoom;
     let lod = Lod::new(&scene, lod::level_order(&scene, data_zoom as f64));
+    let portrayal = Arc::new(portrayal);
+    let symbols = identify::Symbols::new(portrayal.clone(), sprite_src.dir());
     let mut app = App {
         night: args.night || tools.saved_night().unwrap_or(false),
         args,
         scene,
-        cam: Camera { center: [0.0, 0.0], scale: 1.0, data_zoom },
+        cam: Camera { center: [0.0, 0.0], scale: 1.0, rot: 0.0, data_zoom },
         renderer: None,
         cursor: [0.0, 0.0],
         drag: None,
+        click_at: None,
         touches: Vec::new(),
         pan_samples: Default::default(),
         fling: None,
-        press: None,
+        gesture: gesture::Recognizer::default(),
+        zoom_anim: None,
+        zoom_samples: Default::default(),
+        zoom_anchor_at: [0.0; 2],
+        zoom_fling: None,
         input_at: None,
         chart_dirty: true,
         cache: None,
@@ -1753,7 +2289,8 @@ fn run() -> anyhow::Result<()> {
         pending_route: None,
         charts,
         chart,
-        portrayal: Arc::new(portrayal),
+        symbols,
+        portrayal,
         loading: None,
         styles: style_list,
         style,
@@ -1762,22 +2299,33 @@ fn run() -> anyhow::Result<()> {
         mobile: None,
         gps: None,
         fix: None,
+        rotator: orient::Rotator::default(),
+        twist: orient::Twist::default(),
+        turned: false,
+        following: false,
+        started: Instant::now(),
         streamer: None,
         #[cfg(target_os = "ios")]
         in_scene: false,
     };
-    if app.args.mobile {
-        app.mobile = Some(mobile::Mobile::new());
+    // One layout for phone, tablet and desktop (mobile.rs); `--classic`
+    // keeps the old desktop panel for now.
+    if app.args.mobile || !app.args.classic {
+        let mut m = mobile::Mobile::new();
+        m.preview = app.args.mobile && !cfg!(target_os = "ios");
+        app.mobile = Some(m);
     }
+    if let Some(m) = app.args.orientation {
+        app.tools.orient = m;
+    }
+    // Screenshots show the rotation it settles on, without the turn.
+    app.rotator.snap = app.args.screenshot.is_some();
     if let Some([lon, lat, kn, deg]) = app.args.sim_gps {
         app.gps = Some(gps::Gps::sim(lon, lat, kn, deg));
         app.fix = app.gps.as_ref().and_then(gps::Gps::latest);
     }
     if let Some((a, b)) = app.args.route {
-        let m = |(lon, lat): (f64, f64)| ui::Marker {
-            name: geo::fmt_pos(lat, lon),
-            world: lonlat_to_world(&app.scene, lon, lat),
-        };
+        let m = |(lon, lat): (f64, f64)| state::Marker { name: geo::fmt_pos(lat, lon), world: lonlat_to_world(&app.scene, lon, lat) };
         let (ma, mb) = (m(a), m(b));
         if app.args.screenshot.is_some() {
             app.tools.sync = true;
@@ -1786,69 +2334,7 @@ fn run() -> anyhow::Result<()> {
     }
 
     if let Some(out) = app.args.screenshot.clone() {
-        let d = app.args.dpr.unwrap_or(1.0);
-        let phys = ((app.args.size.0 as f64 * d) as u32, (app.args.size.1 as f64 * d) as u32);
-        let r = pollster::block_on(Renderer::new(None, phys, d as f32, &app.scene, app.sprite_src.clone(), app.gpu_opts()))?;
-        if !app.args.no_ui {
-            app.gui = Some(ui::Gui::new(r.device(), r.format(), None));
-            app.tools.no_persist();
-        }
-        app.set_renderer(r);
-        app.start_streaming();
-        let vp = app.logical_viewport();
-        app.fit(vp);
-        if let Some((a, b)) = app.pending_route.take() {
-            app.tools.set_route(a, b);
-            if let Some(t) = app.tools.route_summary() {
-                eprintln!("{t}");
-            }
-        }
-        if app.args.switch_to.is_some() || app.args.switch_style.is_some() {
-            let chart = match &app.args.switch_to {
-                Some(n) => app.charts.iter().position(|p| chart_name(p) == *n).ok_or_else(|| anyhow::anyhow!("--switch-to: no chart named {n}"))?,
-                None => app.chart,
-            };
-            let style = match &app.args.switch_style {
-                Some(n) => app.styles.iter().position(|o| o.key() == *n || o.label() == *n).ok_or_else(|| anyhow::anyhow!("--switch-style: no style named {n}"))?,
-                None => app.style,
-            };
-            app.reload(chart, style);
-            while app.loading.is_some() {
-                std::thread::sleep(Duration::from_millis(20));
-                app.poll_chart();
-            }
-            if let Some(e) = &app.tools.chart_error {
-                anyhow::bail!("{e}");
-            }
-            eprintln!("switched to {} · {}", chart_name(&app.charts[app.chart]), app.styles[app.style].label());
-            if let Some(t) = app.tools.route_summary() {
-                eprintln!("after switch: {t}");
-            }
-        }
-        let t = Instant::now();
-        // egui lays windows out over a couple of frames and fades them in;
-        // run enough simulated frames for both to settle.
-        for i in 0..30 {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp[0] as f32, vp[1] as f32))),
-                time: Some(i as f64 / 30.0),
-                predicted_dt: 1.0 / 30.0,
-                ..Default::default()
-            };
-            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(d as f32);
-            app.run_ui(Some(raw));
-        }
-        app.load_view_now();
-        app.draw(Some(&out))?;
-        eprintln!(
-            "wrote {} ({:.1} ms) at z{:.1}: tiles z{}, {} blocks drawn",
-            out.display(),
-            t.elapsed().as_secs_f64() * 1000.0,
-            app.cam.zoom(),
-            app.stats.0,
-            app.stats.1
-        );
-        return Ok(());
+        return app.screenshot(&out);
     }
 
     #[cfg(target_os = "ios")]
@@ -1867,4 +2353,60 @@ fn run() -> anyhow::Result<()> {
     remember_style(&app.styles[app.style].key());
     el.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    fn cam(rot: f64) -> Camera {
+        Camera { center: [1000.0, -2000.0], scale: 0.37, rot, data_zoom: 14 }
+    }
+
+    #[test]
+    fn screen_world_round_trip_when_turned() {
+        let vp = [402.0, 874.0];
+        for rot in [0.0, 17.0, 90.0, 233.5, 359.0] {
+            let c = cam(rot);
+            for p in [[0.0, 0.0], [201.0, 437.0], [400.0, 13.0], [-50.0, 900.0]] {
+                let q = c.world_to_screen(c.screen_to_world(p, vp), vp);
+                assert!((q[0] - p[0]).abs() < 1e-9 && (q[1] - p[1]).abs() < 1e-9, "{rot}: {p:?} -> {q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn course_points_up_when_turned_to_it() {
+        let vp = [400.0, 800.0];
+        // Course 60°: a point ahead of the centre (world y grows southwards)
+        // is straight above it on screen.
+        let c = cam(60.0);
+        let a = 60f64.to_radians();
+        let ahead = [c.center[0] + a.sin() * 100.0, c.center[1] - a.cos() * 100.0];
+        let s = c.world_to_screen(ahead, vp);
+        assert!((s[0] - 200.0).abs() < 1e-9 && s[1] < 400.0, "{s:?}");
+        // North is up and to the left.
+        let n = c.world_to_screen([c.center[0], c.center[1] - 100.0], vp);
+        assert!(n[0] < 200.0 && n[1] < 400.0);
+    }
+
+    #[test]
+    fn pan_follows_the_finger_and_the_view_rect_covers_the_screen() {
+        let vp = [402.0, 874.0];
+        let mut c = cam(130.0);
+        let w = c.screen_to_world([100.0, 100.0], vp);
+        c.pan([30.0, -45.0]);
+        let s = c.world_to_screen(w, vp);
+        assert!((s[0] - 130.0).abs() < 1e-9 && (s[1] - 55.0).abs() < 1e-9, "{s:?}");
+        let r = c.view_rect(vp, 0.0);
+        for p in [[0.0, 0.0], [vp[0], 0.0], [0.0, vp[1]], vp] {
+            let q = c.screen_to_world(p, vp);
+            assert!(q[0] >= r[0] - 1e-9 && q[0] <= r[2] + 1e-9 && q[1] >= r[1] - 1e-9 && q[1] <= r[3] + 1e-9);
+        }
+        // Zooming keeps the anchor in place when turned.
+        let w = c.screen_to_world([50.0, 700.0], vp);
+        c.zoom_at(2.0, [50.0, 700.0], vp);
+        let s = c.world_to_screen(w, vp);
+        assert!((s[0] - 50.0).abs() < 1e-6 && (s[1] - 700.0).abs() < 1e-6);
+    }
 }

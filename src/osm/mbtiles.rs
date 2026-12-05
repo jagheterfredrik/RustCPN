@@ -54,10 +54,7 @@ pub fn write(path: &Path, tiles: &BTreeMap<(u8, u32, u32), Vec<u8>>, meta: &Meta
             ("type", "overlay".to_string()),
             ("version", "1".to_string()),
             ("bounds", format!("{:.6},{:.6},{:.6},{:.6}", b.west, b.south, b.east, b.north)),
-            (
-                "center",
-                format!("{:.6},{:.6},{}", (b.west + b.east) / 2.0, (b.south + b.north) / 2.0, center_zoom),
-            ),
+            ("center", format!("{:.6},{:.6},{}", (b.west + b.east) / 2.0, (b.south + b.north) / 2.0, center_zoom)),
             ("minzoom", meta.minzoom.to_string()),
             ("maxzoom", meta.maxzoom.to_string()),
             ("attribution", ATTRIBUTION.to_string()),

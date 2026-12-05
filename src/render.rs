@@ -16,8 +16,8 @@ use winit::window::Window;
 
 use crate::lod::FramePlan;
 use crate::scene::{BlockGeo, Chunked, DrawRange, GpuFill, GpuLine, GpuPatFill, GpuPatLine, GpuSprite, GpuSymbol, Scene};
-use crate::style::PALETTE_LEN;
 use crate::sprites;
+use crate::style::PALETTE_LEN;
 use crate::text::{self, Atlas, GpuGlyph, Labels};
 
 /// GPU choices made by the user (Settings pane).
@@ -65,7 +65,15 @@ impl Cache {
         px * (4 + self.samples as usize + if self.msaa_view.is_some() { 4 * self.samples as usize } else { 0 })
     }
 
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32, msaa: u32, layout: &wgpu::BindGroupLayout, blit_buf: &wgpu::Buffer) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        msaa: u32,
+        layout: &wgpu::BindGroupLayout,
+        blit_buf: &wgpu::Buffer,
+    ) -> Self {
         let (width, height) = (w + 2 * OVERSCAN, h + 2 * OVERSCAN);
         let view = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -132,6 +140,9 @@ pub struct Globals {
     pub dpr: f32,
     /// 1.0 for the night sprite sheet.
     pub night: f32,
+    /// The chart's rotation: cos and sin of the bearing at the top.
+    pub rot: [f32; 2],
+    pub _pad: [f32; 2],
     pub palette: [[f32; 4]; PALETTE_LEN],
 }
 
@@ -165,6 +176,8 @@ pub struct Renderer {
     pat_fills: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
     pat_lines: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
     sprite_buf: wgpu::Buffer,
+    sprite_vis_buf: wgpu::Buffer,
+    icons: text::IconPlacer,
     sprite_bg: wgpu::BindGroup,
     sprite_layout: wgpu::BindGroupLayout,
     sprite_sampler: wgpu::Sampler,
@@ -187,11 +200,7 @@ fn buffer<T: Pod>(device: &wgpu::Device, label: &str, data: &[T], usage: wgpu::B
     if bytes.is_empty() {
         bytes.resize(16, 0);
     }
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: &bytes,
-        usage,
-    })
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &bytes, usage })
 }
 
 /// GPU buffers for a scene's static geometry.
@@ -204,6 +213,8 @@ struct SceneBufs {
     sym_buf: wgpu::Buffer,
     rect_buf: wgpu::Buffer,
     sprite_buf: wgpu::Buffer,
+    /// Per sprite visibility (f32), written by `Renderer::update_icons`.
+    sprite_vis_buf: wgpu::Buffer,
 }
 
 impl SceneBufs {
@@ -219,6 +230,7 @@ impl SceneBufs {
             sym_buf: buffer(device, "symbols", &scene.symbols, U::VERTEX),
             rect_buf: buffer(device, "tile rects", &scene.tile_rects, U::VERTEX),
             sprite_buf: buffer(device, "sprites", &scene.sprites, U::VERTEX),
+            sprite_vis_buf: buffer(device, "sprite visibility", &vec![1.0f32; scene.sprites.len().max(1)], U::VERTEX | U::COPY_DST),
         }
     }
 }
@@ -235,7 +247,12 @@ pub struct GpuBlock {
 
 /// Puts `c`'s meshes into free slots of `slots` and returns its ranges
 /// renumbered to those slots.
-fn upload_chunked<V: Pod>(device: &wgpu::Device, name: &str, slots: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>, c: &Chunked<V>) -> Vec<DrawRange> {
+fn upload_chunked<V: Pod>(
+    device: &wgpu::Device,
+    name: &str,
+    slots: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    c: &Chunked<V>,
+) -> Vec<DrawRange> {
     let ids: Vec<u32> = c
         .meshes
         .iter()
@@ -359,21 +376,12 @@ impl Pipelines {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
                 layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask,
-                    })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask })],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -433,14 +441,22 @@ impl Pipelines {
             &layout_s,
             "vs_sprite",
             "fs_sprite",
-            &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuSprite>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x2, 1 => Float32x4, 2 => Float32x4, 3 => Float32x2,
-                    4 => Float32x2, 5 => Float32x3, 6 => Float32, 7 => Float32x2
-                ],
-            }],
+            &[
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuSprite>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2, 1 => Float32x4, 2 => Float32x4, 3 => Float32x2,
+                        4 => Float32x2, 5 => Float32x3, 6 => Float32, 7 => Float32x2, 9 => Float32
+                    ],
+                },
+                wgpu::VertexBufferLayout {
+                    // Per sprite: shown (1) or hidden by the icon declutter (0).
+                    array_stride: 4,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![8 => Float32],
+                },
+            ],
         );
         let patfill_pipe = make(
             "pattern fill",
@@ -492,7 +508,7 @@ impl Pipelines {
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4,
-                    4 => Uint32, 5 => Uint32
+                    4 => Uint32, 5 => Uint32, 6 => Float32
                 ],
             }],
             always,
@@ -613,10 +629,8 @@ impl Renderer {
             ],
         });
         let cache = Cache::new(&device, format, config.width, config.height, msaa, &blit_layout, &blit_buf);
-        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("blit"),
-            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
-        });
+        let blit_shader = device
+            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
         let blit_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -663,11 +677,7 @@ impl Renderer {
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             }],
         });
@@ -767,6 +777,8 @@ impl Renderer {
             pat_fills: geo.pat_fills,
             pat_lines: geo.pat_lines,
             sprite_buf: geo.sprite_buf,
+            sprite_vis_buf: geo.sprite_vis_buf,
+            icons: text::IconPlacer::new(&scene.sprite_prio),
             sprite_bg,
             sprite_layout,
             sprite_sampler,
@@ -812,6 +824,8 @@ impl Renderer {
         self.sym_buf = geo.sym_buf;
         self.rect_buf = geo.rect_buf;
         self.sprite_buf = geo.sprite_buf;
+        self.sprite_vis_buf = geo.sprite_vis_buf;
+        self.icons = text::IconPlacer::new(&scene.sprite_prio);
         self.pat_fills = geo.pat_fills;
         self.pat_lines = geo.pat_lines;
         self.atlas_bg = bg;
@@ -834,14 +848,7 @@ impl Renderer {
         self.labels = labels;
         self.glyph_buf = buf;
         self.glyph_count = 0;
-        self.sprite_bg = build_sprites(
-            &self.device,
-            &self.queue,
-            &self.sprite_layout,
-            &self.sprite_sampler,
-            &self.sprite_src,
-            dpr,
-        )?;
+        self.sprite_bg = build_sprites(&self.device, &self.queue, &self.sprite_layout, &self.sprite_sampler, &self.sprite_src, dpr)?;
         Ok(())
     }
 
@@ -874,7 +881,8 @@ impl Renderer {
         if n != self.msaa {
             self.msaa = n;
             self.pipes = Pipelines::new(&self.device, self.config.format, n, &self.globals_layout, &self.sprite_layout, &self.atlas_layout);
-            self.cache = Cache::new(&self.device, self.config.format, self.config.width, self.config.height, n, &self.blit_layout, &self.blit_buf);
+            self.cache =
+                Cache::new(&self.device, self.config.format, self.config.width, self.config.height, n, &self.blit_layout, &self.blit_buf);
         }
         n
     }
@@ -916,14 +924,41 @@ impl Renderer {
         project: impl Fn([f32; 2]) -> [f32; 2],
         logical_viewport: [f32; 2],
         zoom: f32,
+        rot: f32,
         shown: impl Fn(u8, [f32; 2]) -> bool,
     ) {
-        text::declutter(&self.labels, &mut self.visible_glyphs, project, logical_viewport, zoom, shown);
+        text::declutter(&self.labels, &mut self.visible_glyphs, project, logical_viewport, zoom, rot, shown);
         self.glyph_count = self.visible_glyphs.len() as u32;
         if !self.visible_glyphs.is_empty() {
-            self.queue
-                .write_buffer(&self.glyph_buf, 0, bytemuck::cast_slice(&self.visible_glyphs));
+            self.queue.write_buffer(&self.glyph_buf, 0, bytemuck::cast_slice(&self.visible_glyphs));
         }
+    }
+
+    /// Re-run the icon declutter for the sprites about to be drawn.
+    pub fn update_icons(
+        &mut self,
+        scene: &Scene,
+        ranges: &[std::ops::Range<u32>],
+        project: impl Fn([f32; 2]) -> [f32; 2],
+        logical_viewport: [f32; 2],
+        zoom: f32,
+    ) {
+        if scene.sprites.is_empty() || self.icons.vis.len() != scene.sprites.len() {
+            return;
+        }
+        self.icons.place(&scene.sprites, &scene.sprite_prio, ranges, project, logical_viewport, zoom);
+        if crate::debug::debug().icons {
+            let drawn: u32 = ranges.iter().map(|r| r.len() as u32).sum();
+            let hidden = self.icons.vis.iter().filter(|&&v| v < 0.5).count();
+            let mut by = [0usize; 4];
+            for (i, v) in self.icons.vis.iter().enumerate() {
+                if *v < 0.5 {
+                    by[scene.sprite_prio[i].min(3) as usize] += 1;
+                }
+            }
+            eprintln!("declutter: {drawn} icons in drawn blocks, {hidden} hidden (by priority {by:?})");
+        }
+        self.queue.write_buffer(&self.sprite_vis_buf, 0, bytemuck::cast_slice(&self.icons.vis));
     }
 
     /// Draws the chart into the cache when given one, then copies the cache
@@ -966,12 +1001,7 @@ impl Renderer {
                     view: self.cache.msaa_view.as_ref().unwrap_or(&self.cache.view),
                     resolve_target: self.cache.msaa_view.as_ref().map(|_| &self.cache.view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: clear[0] as f64,
-                            g: clear[1] as f64,
-                            b: clear[2] as f64,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: 1.0 }),
                         // With MSAA only the resolved copy is kept.
                         store: if self.cache.msaa_view.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
@@ -979,10 +1009,7 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.cache.stencil_view,
                     depth_ops: None,
-                    stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
+                    stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -1025,6 +1052,7 @@ impl Renderer {
                 pass.set_pipeline(&self.pipes.sprite_pipe);
                 pass.set_bind_group(1, &self.sprite_bg, &[]);
                 pass.set_vertex_buffer(0, self.sprite_buf.slice(..));
+                pass.set_vertex_buffer(1, self.sprite_vis_buf.slice(..));
                 for r in &lp.sprites {
                     pass.draw(0..6, r.clone());
                 }
@@ -1075,7 +1103,13 @@ impl Renderer {
     }
 
     /// Render one frame offscreen and save it as PNG.
-    pub fn screenshot(&mut self, chart: Option<ChartFrame>, offset: [i32; 2], path: &std::path::Path, overlay: Overlay) -> anyhow::Result<()> {
+    pub fn screenshot(
+        &mut self,
+        chart: Option<ChartFrame>,
+        offset: [i32; 2],
+        path: &std::path::Path,
+        overlay: Overlay,
+    ) -> anyhow::Result<()> {
         let (w, h) = (self.config.width, self.config.height);
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shot"),
@@ -1160,10 +1194,7 @@ fn build_text(
         label: Some("atlas"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())),
-            },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
         ],
     });
@@ -1185,6 +1216,16 @@ pub enum SpriteSource {
     /// Sheets rasterised from the S-101 catalogue's symbols.
     #[cfg(feature = "s101")]
     S101(std::sync::Arc<crate::s101::S101>),
+}
+
+impl SpriteSource {
+    /// The sprite folder, for a Mapbox GL style.
+    pub fn dir(&self) -> Option<std::path::PathBuf> {
+        match self {
+            SpriteSource::Dir(d) => Some(d.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl SpriteSource {
