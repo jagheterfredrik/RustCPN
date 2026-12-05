@@ -483,31 +483,6 @@ impl TileSource {
         hits
     }
 
-    /// Every feature in the most detailed tiles over world rect `r` (x0, y0,
-    /// x1, y1), or None when that is more than `max_tiles` tiles.
-    pub fn features_in(&self, r: [f64; 4], max_tiles: usize) -> Option<Vec<(String, mvt::Feature)>> {
-        let over = |t: &TileRef| {
-            let xf = self.xf(t);
-            let size = TILE * xf.k as f64;
-            let (x0, y0) = (xf.off[0] as f64, xf.off[1] as f64);
-            x0 < r[2] && x0 + size > r[0] && y0 < r[3] && y0 + size > r[1]
-        };
-        let z = self.refs.iter().filter(|t| over(t)).map(|t| t.z).max()?;
-        let tiles: Vec<&TileRef> = self.refs.iter().filter(|t| t.z == z && over(t)).collect();
-        if tiles.len() > max_tiles {
-            return None;
-        }
-        let out = tiles
-            .par_iter()
-            .filter_map(|t| mvt::decode_tile(&t.data.read().ok()?).ok())
-            .flatten()
-            .flat_map_iter(|l| {
-                let name = l.name;
-                l.features.into_iter().map(move |f| (name.clone(), f))
-            })
-            .collect();
-        Some(out)
-    }
 
     fn top_data(&self, x: i64, y: i64) -> Option<Vec<u8>> {
         self.refs[*self.top.get(&(x, y))?].data.read().ok()

@@ -78,8 +78,9 @@ cargo run --release -- --help
 Phone, tablet and desktop share one layout (`src/mobile.rs`). On a wide screen (an iPad, a desktop
 window) the panel and sheets dock in a column at the left that a tab on its edge (or a swipe) slides
 in and out. It starts hidden; the search button opens or hides it, a dropped pin opens it, and closing
-that pin hides it again unless the pin was found with search (then the list comes back). On a desktop a click is a tap and a right click a long press. `--classic` brings back the old
-desktop panel for now. `--mobile` previews a phone or tablet with its screen insets.
+that pin hides it again unless the pin was found with search (then the list comes back). On a desktop a click is a tap, a right click a long press and `Esc` hides the column; there is no
+locate button, and the compass shows only while the chart is turned. `--mobile` previews a phone or
+tablet with its screen insets.
 
 The phone layout: map buttons down the right edge (day/night,
 chart and style, follow the ship, zoom) and a panel at the bottom with speed over ground in knots,
@@ -333,70 +334,46 @@ my-chart/
 └── symbols/sprites/{light,night}/sprite[@2x].{json,png}
 ```
 
-Controls: drag to pan, scroll or pinch to zoom (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, right-click for the point menu, `/` or `Cmd+F`
-to search, `N` day/night, `C` next chart, `R` reset, `+`/`-`, arrow keys, `Esc` closes the menu.
+Controls: drag to pan, scroll or pinch to zoom (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, click to tap, right-click to drop a pin,
+`N` day/night, `C` next chart, `R` reset, `+`/`-`, arrow keys, `Esc` hides the side column.
 The window title shows the cursor position, zoom and CPU time per frame (with the UI's share);
 waiting for the display (vsync) is not counted. `--bench N` opens the window, pans for N frames
-and prints a per-stage timing breakdown (add `--no-ui` to compare without the panel).
+and prints a per-stage timing breakdown (add `--no-ui` to compare without the UI).
 
-### The panel
-
-An egui panel down the left side of the chart: a search box, then two tabs (**Route**,
-**Saved**). It always fits the window and scrolls inside. Drag its right edge to
-make it wider or narrower (double-click the edge for the default width; the width is saved);
-`«` hides it and `/` brings it back. Search results replace the tab while the search box has
-text. On the chart: day/night and Settings at the top right (and a note while a chart loads), `+`/`−` zoom at
-the bottom right with the compass above them (north up / course up, see the phone layout), and a scale bar with the view centre's position and the zoom level at the bottom
-right of the panel. The panel is as tall as its content, at most the window.
+### Search, saved places, routes and settings
 
 - **Search**: fuzzy search over every named feature (`OBJNAM`: places, sea areas, beacons,
   buoys, lighthouses, bridges…). Case- and accent-insensitive (`ingaro` → Ingarö), matches
   abbreviations (`sndhmn` → Sandhamn) and tolerates a typo or two. Ties go to the place
   nearest the view. Typing a position (`59.35 18.72`, `59°21.0'N 18°43.2'E`) offers to go there.
-  `↑`/`↓` and `Enter` pick a result; `A`/`B`/`⭐` on a row set it as route start, destination,
-  or save it.
-- **Saved positions**: right-click the chart → *Save position*, or *Save view centre*. *A*/*B* on a row
-  (or a search result) sets the route's start or destination and shows filled once set; click it
-  again to clear it. The panel stays where it is until the route is planned, then shows the Route
-  tab. Click a
-  name to go there, double-click to rename. Stored in
+  Picking a result or saved place glides the chart there and opens its page.
+- **Saved places**: *Save* on a pin's page; rename it there. Stored in
   `~/Library/Application Support/RustCPN/bookmarks.json` (Windows: `%APPDATA%\RustCPN\`; Linux: `~/.config/RustCPN/`;
   override with `RUSTCPN_BOOKMARKS=path`).
-- **Route**: set A and B by typing a place or position in the *From*/*To* fields, from the
-  right-click menu, a search result or a saved position. A* over a ~10 m depth grid. Presets:
-  *Shortest* (no shore margin, depth or fairway preference), *Balanced* (the defaults) and
-  *Fairways* (fairways 40 % cheaper). The finer options are in Settings, under *Routing*:
+- **Route**: *Route here* or *Start here* on a pin's page. A* over a ~10 m depth grid, with
   *Min depth*, *Speed*, a soft *Prefer depth* (default 6 m), a soft *Keep from
-  shore* margin (75 m), *Prefer fairways* (0–50 %, default 20 %) with checkboxes for which
-  waterways count (*Fairway areas*, *Tracks & routes*), *Corner smoothing* (0–20 %, default
+  shore* margin (75 m), *Prefer fairways* (0–50 %, default 20 %) and which
+  waterways count (fairway areas, tracks and routes), *Corner smoothing* (0–20 %, default
   5 %), *Lock wait* (default 60 min) and *Narrow passages from* (the least width of a narrow
-  passage the route may use, default 5 m; see below). Where the route uses one, the route
-  avoiding them is offered beside it (drawn thin on the chart; *Use this route* switches). Routes go through locks, counting each lock's wait as
+  passage the route may use, default 5 m; see below). Routes go through locks, counting each lock's wait as
   the distance you would sail meanwhile, and list the locks passed. Bridge clearances are not
   checked. Shows distance, time at the given speed, waits, the share on fairways/tracks, and
   course and distance per leg.
-- **What's here?** and **Chart key** (right-click menu): *What's here?* lists the charted
-  objects within a few pixels of the point and the areas it lies in, each with the chart's own
-  symbol and its details in words (see the phone's pin sheet above). *Chart key* lists the kinds
-  of object in view with their symbol and how many there are, updated as the view moves (zoomed
-  out too far, it asks you to zoom in). The symbols are shown with Mapbox GL styles only.
-  Headless: `RUSTCPN_DEBUG_WHATS_HERE=LON,LAT` and `RUSTCPN_DEBUG_KEY=1` open them;
-  `RUSTCPN_DEBUG_IDENTIFY=LON,LAT` prints what is charted at a point.
-- **Settings** (the gear, top right), in three tabs: *Routing* (above), *Chart* (chart, style, the
-  Charts and Styles folders, the debug grid) and *Display* (anti-aliasing, GPU). The folders (*Choose…* opens a folder picker,
-  *Automatic* goes back to looking for `data/` and `style/`; the chart lists update and the
-  chart reloads if needed), the route settings, day/night, anti-aliasing, GPU preference
-  the panel width and the chart orientation are saved as you change them to `settings.json` next to
-  `bookmarks.json` (override with `RUSTCPN_SETTINGS=path`) and restored at start-up.
+- **What's here?**: a pin's page lists the charted objects at the point and the areas it lies
+  in, with their details in words. `RUSTCPN_DEBUG_IDENTIFY=LON,LAT` prints what is charted at a point.
+- **Settings**: there is no settings screen for now. The route settings, the Charts and Styles
+  folders, anti-aliasing, GPU preference, day/night, the side column and the chart orientation
+  are kept in `settings.json` next to `bookmarks.json` (override with `RUSTCPN_SETTINGS=path`)
+  and restored at start-up; edit the file to change them.
   Command-line options override them for that run; headless `--screenshot` runs neither read
   nor write them.
 
-Headless: `--search TEXT` fills the search box, `--tab route|saved` picks the tab, `--panel-width PX` sets the panel width and `--settings chart|routing|display` opens Settings at that tab, and `--route LON,LAT:LON,LAT` plans a route,
+Headless: `--route LON,LAT:LON,LAT` plans a route,
 so both show in `--screenshot` output, and the route summary (locks, warnings) is printed.
 Planner options: `--min-depth M`, `--pref-depth M`, `--shore M`, `--fairway-pref PCT`,
 `--smoothing PCT`, `--lock-wait MIN`, `--shortest`, `--narrow-width M`. `--grid` shades the depth grid
 (red: too shallow, green: waterway, blue: lock chamber, amber: blocked cell with charted water
-inside (where a narrow passage may be looked for)). `--no-ui` hides the panel. `--msaa 1|2|4|8` sets
+inside (where a narrow passage may be looked for)). `--no-ui` hides the UI. `--msaa 1|2|4|8` sets
 anti-aliasing.
 
 ## How the route planner works
@@ -534,7 +511,7 @@ opening hours, bridge clearances and depth contours inside an area are ignored.
 | Tiles | `src/tiles.rs` | Tile folder or MBTiles file, each tile read when needed (MBTiles: by SQLite query, one connection per thread reading). |
 | Routing | `src/route.rs` | Depth grid, locks, route planner. |
 | | `src/mesh.rs` | Narrow passages checked against the chart outlines (constrained Delaunay triangulation, `spade`). |
-| UI | `src/ui.rs`, `src/mobile.rs`, `src/state.rs`, `src/draw.rs`, `src/persist.rs`, `src/search.rs`, `src/geo.rs`, `src/units.rs` | the shared phone/tablet/desktop layout (`mobile.rs`; the old desktop panel `ui.rs` with `--classic`) drawn into the same frame after the chart, both driving the shared state in `state.rs` (route, saved places, planner settings; saved by `persist.rs`); markers and the route are painted by egui in screen space from the camera (`draw.rs`). |
+| UI | `src/mobile.rs`, `src/gui.rs`, `src/state.rs`, `src/draw.rs`, `src/persist.rs`, `src/search.rs`, `src/geo.rs`, `src/units.rs` | the shared phone/tablet/desktop layout (`mobile.rs`; egui's glue in `gui.rs`) drawn into the same frame after the chart, driving the shared state in `state.rs` (route, saved places, planner settings; saved by `persist.rs`); markers and the route are painted by egui in screen space from the camera (`draw.rs`). |
 | Orientation | `src/orient.rs`, `Camera` in `src/main.rs` | The camera has a rotation (the bearing at the top) besides its centre and scale; `world_to_screen`/`screen_to_world`, panning, the overlays and hit tests all go through it, and the shader turns world offsets (positions, line normals) the same way while icon and glyph quads stay screen-aligned. Culling and label/icon declutter use the bounding box of the turned view. `Rotator` decides the rotation each frame (leg up, averaged course with a dead band and rate limit, held while the chart is being moved). |
 | Render | `src/render.rs`, `src/shader.wgsl` | Pipelines for fills, lines, symbols, sprites and text with configurable MSAA, drawn to a non-sRGB target so blending happens in gamma space as in a browser. The chart is drawn into an overscan cache larger than the window, so panning within the margin is a texture copy. Lines are extruded along their normals in the vertex shader, so widths and dash patterns stay in screen pixels at every zoom. Built-in symbols are instanced quads drawn with SDF shapes. |
 

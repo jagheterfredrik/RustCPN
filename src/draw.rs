@@ -12,7 +12,6 @@ pub(crate) const ROUTE: Color32 = Color32::from_rgb(200, 0, 160);
 pub(crate) const A_COL: Color32 = Color32::from_rgb(20, 150, 60);
 pub(crate) const B_COL: Color32 = Color32::from_rgb(210, 40, 40);
 pub(crate) const BM_COL: Color32 = Color32::from_rgb(240, 170, 0);
-pub(crate) const HL_COL: Color32 = Color32::from_rgb(0, 120, 255);
 pub(crate) const WARN_COL: Color32 = Color32::from_rgb(220, 120, 0);
 
 impl Tools {
@@ -56,12 +55,6 @@ impl Tools {
 
     pub(crate) fn paint_overlay(&self, ctx: &egui::Context, v: &View) {
         let painter = ctx.layer_painter(egui::LayerId::background());
-        // The point "What's here?" describes.
-        if let Some((w, _, _)) = &self.panel.what {
-            let c = v.project(*w);
-            painter.circle_stroke(c, 9.0, Stroke::new(4.0_f32, Color32::from_white_alpha(200)));
-            painter.circle_stroke(c, 9.0, Stroke::new(2.0_f32, HL_COL));
-        }
         let halo = if *v.night { Color32::from_black_alpha(200) } else { Color32::from_white_alpha(220) };
         let text_col = if *v.night { Color32::from_gray(220) } else { Color32::from_gray(20) };
         let font = FontId::proportional(12.0);
@@ -137,14 +130,6 @@ impl Tools {
             label(p, &bm.name, text_col);
         }
 
-        // Search pick.
-        if let Some(h) = &self.panel.highlight {
-            let p = v.project(h.world);
-            painter.circle_stroke(p, 11.0, Stroke::new(4.0_f32, halo));
-            painter.circle_stroke(p, 11.0, Stroke::new(2.5_f32, HL_COL));
-            label(p + Vec2::new(6.0, 0.0), &h.name, text_col);
-        }
-
         // A and B.
         for (m, col, t) in [(&self.a, A_COL, "A"), (&self.b, B_COL, "B")] {
             if let Some(m) = m {
@@ -152,12 +137,6 @@ impl Tools {
                 painter.circle(p, 9.0, col, Stroke::new(2.0_f32, Color32::WHITE));
                 painter.text(p, Align2::CENTER_CENTER, t, FontId::proportional(11.0), Color32::WHITE);
             }
-        }
-
-        // Menu target.
-        if let Some((_, w)) = self.panel.menu {
-            let p = v.project(w);
-            painter.circle_stroke(p, 5.0, Stroke::new(2.0_f32, text_col));
         }
     }
 }

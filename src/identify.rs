@@ -852,36 +852,7 @@ fn visible(img: &crate::sprites::SheetImage, uv: [f32; 4]) -> [f32; 4] {
     [a[0] as f32 / w, a[1] as f32 / h, b[0] as f32 / w, b[1] as f32 / h]
 }
 
-/// One line of the chart key: a kind of object in view, how many, and an
-/// example for its symbol.
-pub struct KeyEntry {
-    pub title: String,
-    pub icon: Option<String>,
-    pub count: usize,
-}
 
-/// The kinds of object in the tiles sampled for the view, most common
-/// first, those with a symbol before those without.
-pub fn key_entries(found: &[(String, Feature)], symbols: &Symbols) -> Vec<KeyEntry> {
-    let mut out: Vec<KeyEntry> = Vec::new();
-    for (layer, f) in found {
-        let Some(i) = describe(layer, f) else { continue };
-        if matches!(i.class.as_str(), "SOUNDG" | "LNDRGN" | "SEAARE" | "BUISGL" | "ROADWY" | "RAILWY" | "LIGHTS" | "LNDARE") {
-            continue;
-        }
-        match out.iter_mut().find(|e| e.title == i.title) {
-            Some(e) => {
-                e.count += 1;
-                if e.icon.is_none() {
-                    e.icon = symbols.icon_for(layer, f);
-                }
-            }
-            None => out.push(KeyEntry { title: i.title, icon: symbols.icon_for(layer, f), count: 1 }),
-        }
-    }
-    out.sort_by(|a, b| b.icon.is_some().cmp(&a.icon.is_some()).then(b.count.cmp(&a.count)).then(a.title.cmp(&b.title)));
-    out
-}
 
 /// Paints one object at `at` (top left) within `width`: its symbol (when
 /// `indent`, in a column on the left), its kind and name, and its details
@@ -1411,27 +1382,5 @@ mod tests {
         // An unlit buoy keeps the light next to it.
         let hits = [hit("LIGHTS_POINT", light(), [0.0; 2]), hit("BOYLAT_POINT", pt(&[("COLOUR", st("[4]"))]), [0.0; 2])];
         assert_eq!(describe_hits(&hits, None).len(), 2);
-    }
-
-    #[test]
-    fn key_entries_count_kinds_most_common_first() {
-        let symbols = Symbols::new(std::sync::Arc::new(crate::scene::Portrayal::Basic), None);
-        let found: Vec<(String, Feature)> = vec![
-            ("WRECKS_POINT".into(), pt(&[])),
-            ("BOYLAT_POINT".into(), pt(&[("COLOUR", st("[3]"))])),
-            ("DEPARE_POLYGON".into(), area(&[("DRVAL1", n(0.0))])),
-            ("BOYLAT_POINT".into(), pt(&[("COLOUR", st("[3]")), ("OBJNAM", st("A"))])),
-            ("BOYLAT_POINT".into(), pt(&[("COLOUR", st("[3]"))])),
-            ("DEPARE_POLYGON".into(), area(&[("DRVAL1", n(3.0))])),
-            ("BRIDGE_LINE".into(), feat(GeomType::Line, &[])),
-            // Left out of the key.
-            ("SOUNDG_POINT".into(), pt(&[("ZVALUE", n(1.0))])),
-            ("LIGHTS_POINT".into(), pt(&[("LITCHR", n(1.0))])),
-            ("COALNE_LINE".into(), feat(GeomType::Line, &[])),
-        ];
-        let got: Vec<(String, usize)> = key_entries(&found, &symbols).into_iter().map(|e| (e.title, e.count)).collect();
-        let want: Vec<(String, usize)> =
-            [("Port lateral buoy", 3), ("Depth area", 2), ("Bridge", 1), ("Wreck", 1)].iter().map(|(t, c)| (t.to_string(), *c)).collect();
-        assert_eq!(got, want);
     }
 }

@@ -139,13 +139,6 @@ pub fn distance_nm(a: (f64, f64), b: (f64, f64)) -> f64 {
     2.0 * EARTH_NM * h.sqrt().asin()
 }
 
-/// Initial true bearing from `a` to `b` in degrees, 0..360. Points are (lat, lon).
-pub fn bearing(a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (la1, lo1, la2, lo2) = (a.0.to_radians(), a.1.to_radians(), b.0.to_radians(), b.1.to_radians());
-    let y = (lo2 - lo1).sin() * la2.cos();
-    let x = la1.cos() * la2.sin() - la1.sin() * la2.cos() * (lo2 - lo1).cos();
-    (y.atan2(x).to_degrees() + 360.0) % 360.0
-}
 
 #[cfg(test)]
 mod tests {
@@ -177,7 +170,5 @@ mod tests {
         // One minute of latitude is one nautical mile.
         let d = distance_nm((59.0, 18.0), (59.0 + 1.0 / 60.0, 18.0));
         assert!((d - 1.0).abs() < 0.01, "{d}");
-        assert!((bearing((59.0, 18.0), (60.0, 18.0)) - 0.0).abs() < 1e-6);
-        assert!((bearing((59.0, 18.0), (59.0, 19.0)) - 90.0).abs() < 1.0);
     }
 }

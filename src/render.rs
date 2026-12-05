@@ -891,11 +891,6 @@ impl Renderer {
         self.msaa
     }
 
-    /// MSAA sample counts this GPU supports.
-    pub fn msaa_counts(&self) -> &[u32] {
-        &self.msaa_counts
-    }
-
     /// Name and backend of the GPU in use.
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name

@@ -323,18 +323,11 @@ pub struct Tools {
     pub styles_dir: Option<PathBuf>,
     pub folders_changed: bool,
     pub folder_note: Option<String>,
-    /// The desktop panel's widget state (only `ui` and the overlay use it).
-    pub(crate) panel: crate::ui::Panel,
 }
 
-/// What the renderer reports back for the Settings window.
+/// What the renderer reports back.
 #[derive(Default)]
 pub struct GpuStatus {
-    pub name: String,
-    /// Supported MSAA sample counts.
-    pub msaa_counts: Vec<u32>,
-    /// GPU preference the renderer was started with.
-    pub started_high_performance: bool,
     /// MSAA count in use (differs from the setting with --msaa, or when
     /// the GPU lacks the chosen count).
     pub active_msaa: u32,
@@ -350,10 +343,6 @@ pub struct View<'a> {
     pub night: &'a mut bool,
     /// The chart's symbols, for "What's here?" and the chart key.
     pub symbols: &'a mut crate::identify::Symbols,
-    /// The chart follows the ship (course up acts only then).
-    pub following: bool,
-    /// The own ship (world units), with a fix.
-    pub ship: Option<[f64; 2]>,
 }
 
 impl View<'_> {
@@ -381,16 +370,6 @@ impl View<'_> {
     }
     pub(crate) fn world(&self, lat: f64, lon: f64) -> [f64; 2] {
         crate::lonlat_to_world(self.scene, lon, lat)
-    }
-    pub(crate) fn fly_to(&mut self, w: [f64; 2], min_zoom: f64) {
-        self.cam.center = w;
-        if self.cam.zoom() < min_zoom {
-            self.cam.set_zoom(min_zoom);
-        }
-    }
-    pub(crate) fn pos_text(&self, w: [f64; 2]) -> String {
-        let (lat, lon) = self.latlon(w);
-        geo::fmt_pos(lat, lon)
     }
 }
 
@@ -459,7 +438,6 @@ impl Tools {
             folders_changed: false,
             folder_note: None,
 
-            panel: crate::ui::Panel::new(),
         };
         if let Some(st) = loaded {
             t.apply(&st);
@@ -512,11 +490,9 @@ impl Tools {
         };
         self.a.as_mut().map(remap);
         self.b.as_mut().map(remap);
-        self.panel.highlight.as_mut().map(remap);
         self.index = index;
         self.grid = Arc::new(grid);
         self.proj = new;
-        self.panel.chart_changed();
         self.request_route();
     }
 
@@ -862,7 +838,6 @@ impl Tools {
                     }
                     Err(e) => RouteState::Failed(e),
                 };
-                self.panel.route_done();
             }
         }
     }
@@ -922,7 +897,6 @@ impl Tools {
     /// Saves the place at `w` under `name` (or the nearest place's name).
     pub(crate) fn save_place(&mut self, v: &View, name: Option<String>, w: [f64; 2]) {
         self.add_bookmark(v, name, w);
-        self.panel.renaming = None;
     }
 
     /// The saved place at `w`, if any.
@@ -994,7 +968,6 @@ impl Tools {
             None => format!("Position {}", self.bookmarks.len() + 1),
         });
         self.bookmarks.push(Bookmark { name, lat, lon, home: false });
-        self.panel.renaming = Some(self.bookmarks.len() - 1);
         self.save_bookmarks();
     }
 }

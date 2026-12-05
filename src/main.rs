@@ -4,7 +4,7 @@
 //!   rustcpn [TILE_DIR | TILES.mbtiles] [--night] [--center LON,LAT] [--zoom Z]
 //!             [--screenshot OUT.png] [--size WxH] [--dpr N] [--no-ui]
 //!             [--portrayal s101|mapbox|basic] [--s101 DIR] [--style STYLE.json] [--sprites SPRITE_DIR]
-//!             [--search TEXT] [--tab route|saved] [--panel-width PX] [--settings chart|routing|display] [--route LON,LAT:LON,LAT]
+//!             [--route LON,LAT:LON,LAT]
 //!             [--min-depth M] [--lock-wait MIN]
 //!             [--pref-depth M] [--fairway-pref PCT] [--smoothing PCT]
 //!             [--shore M] [--shortest] [--narrow-width M] [--grid]
@@ -13,13 +13,13 @@
 //!
 //! Drag (mouse or one finger) to pan, scroll/pinch (trackpad or two fingers) to zoom, twist (trackpad or two fingers)
 //! to turn; on a touch screen double tap or tap-drag (down in, up out) zooms in and a two-finger tap out (src/gesture.rs);
-//! right-click for route/save menu,
-//! / to search, N day/night, C next chart, R reset view, +/- zoom, arrows pan, Esc closes the menu.
+//! click to tap, right-click to drop a pin (a long press), Esc hides the side column,
+//! N day/night, C next chart, R reset view, +/- zoom, arrows pan.
 //!
 //! Without a path it opens the chart used last, else the first one in the
 //! Charts folder (Settings; by default `data/` in the current folder or next
-//! to the program, and if there is none it asks for one). The chart, style
-//! and folders can be changed in the panel; the choices are remembered.
+//! to the program, and if there is none it asks for one). The chart and
+//! style used last are remembered.
 
 // A release build on Windows is a GUI program: no console window opens when
 // it is started from Explorer. See `attach_console` for terminals.
@@ -28,6 +28,7 @@
 mod debug;
 mod draw;
 mod geo;
+mod gui;
 mod gesture;
 mod gps;
 mod identify;
@@ -55,7 +56,6 @@ mod style;
 mod styles;
 mod text;
 mod tiles;
-mod ui;
 mod units;
 
 use std::path::{Path, PathBuf};
@@ -96,10 +96,6 @@ struct Args {
     /// Least width of a narrow passage (m).
     narrow_width: Option<f64>,
     shore: Option<f64>,
-    search: Option<String>,
-    tab: Option<String>,
-    panel_width: Option<f32>,
-    settings: Option<String>,
     route: Option<((f64, f64), (f64, f64))>,
     min_depth: Option<f64>,
     lock_wait: Option<f64>,
@@ -113,8 +109,6 @@ struct Args {
     /// `--mobile`: preview the phone or tablet with its screen insets (on
     /// iOS always). The same layout is the desktop's too, without insets.
     mobile: bool,
-    /// `--classic`: the desktop's old panel instead of the shared layout.
-    classic: bool,
     /// A simulated own position: start, speed (kn) and course.
     sim_gps: Option<[f64; 4]>,
     /// North up or course up for this run (overrides the saved choice).
@@ -143,10 +137,6 @@ fn parse_args() -> anyhow::Result<Args> {
         shortest: false,
         narrow_width: None,
         shore: None,
-        search: None,
-        tab: None,
-        panel_width: None,
-        settings: None,
         route: None,
         min_depth: None,
         lock_wait: None,
@@ -156,7 +146,6 @@ fn parse_args() -> anyhow::Result<Args> {
         switch_to: None,
         switch_style: None,
         mobile: cfg!(target_os = "ios"),
-        classic: false,
         sim_gps: None,
         orientation: None,
         rotation: None,
@@ -174,7 +163,6 @@ fn parse_args() -> anyhow::Result<Args> {
             "--no-ui" => a.no_ui = true,
             "--grid" => a.grid = true,
             "--mobile" => a.mobile = true,
-            "--classic" => a.classic = true,
             "--sim-gps" => {
                 let v: Vec<f64> = val()?.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
                 anyhow::ensure!(v.len() == 4, "--sim-gps LON,LAT,KNOTS,COURSE");
@@ -190,10 +178,6 @@ fn parse_args() -> anyhow::Result<Args> {
             "--shortest" => a.shortest = true,
             "--narrow-width" => a.narrow_width = Some(val()?.parse()?),
             "--shore" => a.shore = Some(val()?.parse()?),
-            "--search" => a.search = Some(val()?),
-            "--tab" => a.tab = Some(val()?),
-            "--panel-width" => a.panel_width = Some(val()?.parse()?),
-            "--settings" => a.settings = Some(val()?),
             "--min-depth" => a.min_depth = Some(val()?.parse()?),
             "--lock-wait" => a.lock_wait = Some(val()?.parse()?),
             "--fairway-pref" => a.fairway_pref = Some(val()?.parse()?),
@@ -676,7 +660,7 @@ struct App {
     /// Level drawn first (for the title) and blocks drawn last frame.
     stats: (u32, usize),
     tools: state::Tools,
-    gui: Option<ui::Gui>,
+    gui: Option<gui::Gui>,
     /// When egui next wants a frame (cursor blink, animations).
     next_repaint: Option<Instant>,
     /// --route, applied once the UI exists.
@@ -1022,25 +1006,21 @@ impl App {
                 gui.ctx.pixels_per_point()
             );
         }
-        let ship = self.fix.map(|f| lonlat_to_world(&self.scene, f.lon, f.lat));
         let mut view = state::View {
-            ship,
             cam: &mut self.cam,
             scene: &self.scene,
             vp,
             night: &mut self.night,
             symbols: &mut self.symbols,
-            following: self.following,
         };
         let tools = &mut self.tools;
         let orient = tools.orient;
         let (mobile, fix) = (&mut self.mobile, self.fix);
         // A camera move from the panel (search jump) is picked up by
         // cache_offset like any other.
-        let out = gui.ctx.run(raw, |ctx| match mobile.as_mut() {
-            Some(m) => m.show(ctx, &mut view, tools, fix, insets),
-            None => {
-                tools.show(ctx, &mut view);
+        let out = gui.ctx.run(raw, |ctx| {
+            if let Some(m) = mobile.as_mut() {
+                m.show(ctx, &mut view, tools, fix, insets);
             }
         });
         let delay = gui.finish(out, window.as_deref());
@@ -1272,9 +1252,6 @@ impl App {
 
     fn set_renderer(&mut self, r: Renderer) {
         self.tools.gpu = state::GpuStatus {
-            name: r.adapter_name().to_string(),
-            msaa_counts: r.msaa_counts().to_vec(),
-            started_high_performance: self.tools.gpu_opts.high_performance,
             active_msaa: r.msaa(),
         };
         self.applied_msaa = self.tools.gpu_opts.msaa;
@@ -1530,7 +1507,7 @@ impl ApplicationHandler<()> for App {
         ))
         .expect("renderer");
         if !self.args.no_ui {
-            self.gui = Some(ui::Gui::new(r.device(), r.format(), Some(&window)));
+            self.gui = Some(gui::Gui::new(r.device(), r.format(), Some(&window)));
         }
         if self.gps.is_none() && self.mobile.is_some() {
             // Needs the running app (it may ask for permission).
@@ -1699,7 +1676,6 @@ impl ApplicationHandler<()> for App {
                 // while touching, those are left to the touch code.
                 self.drag = (state == ElementState::Pressed && !taken && self.touches.is_empty() && !self.locked()).then_some(self.cursor);
                 if self.drag.is_some() {
-                    self.tools.close_menu();
                     self.redraw();
                 }
                 // A click that did not pan opens a saved place or charted
@@ -1721,11 +1697,6 @@ impl ApplicationHandler<()> for App {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if !taken && self.mobile.is_some() => {
                 let w = self.cam.screen_to_world(self.cursor, vp);
                 self.mobile.as_mut().expect("guarded by the match arm").long_press(w);
-                self.redraw();
-            }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if !taken => {
-                let w = self.cam.screen_to_world(self.cursor, vp);
-                self.tools.open_menu(self.cursor, w);
                 self.redraw();
             }
             // Locked: the chart ignores every touch (the buttons and panels
@@ -1762,7 +1733,6 @@ impl ApplicationHandler<()> for App {
                         self.touches.push((t.id, p));
                         self.drag = None;
                         self.cursor = p;
-                        self.tools.close_menu();
                         changed = true;
                     }
                     (TouchPhase::Moved, Some(i)) => {
@@ -1843,7 +1813,6 @@ impl ApplicationHandler<()> for App {
                 let step = 100.0;
                 let mid = [vp[0] / 2.0, vp[1] / 2.0];
                 match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => self.tools.close_menu(),
                     // Along the screen, also with the chart turned.
                     Key::Named(NamedKey::ArrowLeft) => self.cam.pan([step, 0.0]),
                     Key::Named(NamedKey::ArrowRight) => self.cam.pan([-step, 0.0]),
@@ -2117,13 +2086,6 @@ fn apply_tool_args(tools: &mut state::Tools, args: &Args) -> anyhow::Result<()> 
     if let Some(m) = args.pref_depth {
         tools.set_pref_depth(m);
     }
-    if let Some(q) = &args.search {
-        tools.set_query(q);
-    }
-    anyhow::ensure!(tools.set_panel(args.panel_width, args.settings.as_deref()), "--settings: expected chart, routing or display");
-    if let Some(t) = &args.tab {
-        anyhow::ensure!(tools.set_tab(t), "--tab: expected route or saved, not {t}");
-    }
     Ok(())
 }
 
@@ -2146,7 +2108,7 @@ impl App {
         let phys = ((self.args.size.0 as f64 * d) as u32, (self.args.size.1 as f64 * d) as u32);
         let r = pollster::block_on(Renderer::new(None, phys, d as f32, &self.scene, self.sprite_src.clone(), self.gpu_opts()))?;
         if !self.args.no_ui {
-            self.gui = Some(ui::Gui::new(r.device(), r.format(), None));
+            self.gui = Some(gui::Gui::new(r.device(), r.format(), None));
             self.tools.no_persist();
         }
         self.set_renderer(r);
@@ -2308,13 +2270,10 @@ fn run() -> anyhow::Result<()> {
         #[cfg(target_os = "ios")]
         in_scene: false,
     };
-    // One layout for phone, tablet and desktop (mobile.rs); `--classic`
-    // keeps the old desktop panel for now.
-    if app.args.mobile || !app.args.classic {
-        let mut m = mobile::Mobile::new();
-        m.preview = app.args.mobile && !cfg!(target_os = "ios");
-        app.mobile = Some(m);
-    }
+    // One layout for phone, tablet and desktop (mobile.rs).
+    let mut m = mobile::Mobile::new();
+    m.preview = app.args.mobile && !cfg!(target_os = "ios");
+    app.mobile = Some(m);
     if let Some(m) = app.args.orientation {
         app.tools.orient = m;
     }

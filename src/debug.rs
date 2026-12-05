@@ -38,10 +38,6 @@ pub struct DebugVars {
     /// set at all, how long each safe zone took is printed.
     pub zone: Option<f64>,
     pub zone_set: bool,
-    /// `RUSTCPN_DEBUG_KEY=1`: the chart key opens at start.
-    pub key: bool,
-    /// `RUSTCPN_DEBUG_WHATS_HERE=LON,LAT`: opens "What's here?" there.
-    pub whats_here: Option<[f64; 2]>,
     /// `RUSTCPN_SIM_ACCURACY=M` / `RUSTCPN_SIM_AGE=S`: a poor or stale
     /// simulated fix.
     pub sim_accuracy: Option<f64>,
@@ -90,8 +86,6 @@ impl DebugVars {
             sheet: text("RUSTCPN_DEBUG_SHEET").and_then(|s| s.parse().ok()),
             zone: text("RUSTCPN_DEBUG_ZONE").and_then(|s| s.parse().ok()),
             zone_set: set("RUSTCPN_DEBUG_ZONE"),
-            key: set("RUSTCPN_DEBUG_KEY"),
-            whats_here: text("RUSTCPN_DEBUG_WHATS_HERE").and_then(|s| lonlat(&s)),
             sim_accuracy: text("RUSTCPN_SIM_ACCURACY").and_then(|s| s.parse().ok()),
             sim_age: text("RUSTCPN_SIM_AGE").and_then(|s| s.parse().ok()),
             identify: text("RUSTCPN_DEBUG_IDENTIFY"),

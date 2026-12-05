@@ -21,10 +21,6 @@ pub fn fmt_duration(secs: f64) -> String {
     if m < 60 { format!("{m} min") } else { format!("{} h {:02} min", m / 60, m % 60) }
 }
 
-/// Nautical miles, with two decimals below 10 nm.
-pub fn fmt_nm(nm: f64) -> String {
-    if nm < 10.0 { format!("{nm:.2} nm") } else { format!("{nm:.1} nm") }
-}
 
 /// Metres below a nautical mile, then nautical miles with `decimals` decimals.
 pub fn fmt_distance(m: f64, decimals: usize) -> String {
@@ -54,8 +50,6 @@ mod tests {
 
     #[test]
     fn distances() {
-        assert_eq!(fmt_nm(3.4321), "3.43 nm");
-        assert_eq!(fmt_nm(12.345), "12.3 nm");
         assert_eq!(fmt_distance(420.4, 2), "420 m");
         assert_eq!(fmt_distance(1851.0, 1), "1851 m");
         assert_eq!(fmt_distance(1852.0, 1), "1.0 nm");
