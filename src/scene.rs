@@ -120,6 +120,37 @@ pub struct Icons {
     pub sprites: SpriteIndex,
 }
 
+/// How features are drawn.
+pub enum Portrayal {
+    /// Built-in S-52-style shapes and colours.
+    Basic,
+    /// Built-in styling with icons and patterns from a Mapbox GL style.
+    Mapbox(Icons),
+    /// The IHO S-101 portrayal rules.
+    #[cfg(feature = "s101")]
+    S101(std::sync::Arc<crate::s101::S101>),
+}
+
+impl Portrayal {
+    pub fn view(&self) -> PortrayalRef<'_> {
+        match self {
+            Portrayal::Basic => PortrayalRef::Basic,
+            Portrayal::Mapbox(ic) => PortrayalRef::Mapbox(ic),
+            #[cfg(feature = "s101")]
+            Portrayal::S101(s) => PortrayalRef::S101(s),
+        }
+    }
+}
+
+/// A borrowed [`Portrayal`].
+#[derive(Clone, Copy)]
+pub enum PortrayalRef<'a> {
+    Basic,
+    Mapbox(&'a Icons),
+    #[cfg(feature = "s101")]
+    S101(&'a crate::s101::S101),
+}
+
 pub struct Label {
     pub pos: [f32; 2],
     pub runs: Vec<TextRun>,
@@ -127,6 +158,9 @@ pub struct Label {
     pub prio: u16,
     pub min_zoom: f32,
     pub offset: [f32; 2],
+    /// Which point of the text sits at the offset anchor: (0, 0) top left,
+    /// (0.5, 0.5) centre, (1, 1) bottom right.
+    pub align: [f32; 2],
     /// Index into `Scene::levels`, so labels follow the per-frame level choice.
     pub level: u8,
 }
@@ -146,6 +180,8 @@ pub struct Block {
     pub pat_fills: Vec<DrawRange>,
     pub pat_lines: Vec<DrawRange>,
     pub lines: Vec<DrawRange>,
+    /// The fills and lines above are on the GPU (streamed in).
+    pub resident: bool,
     pub symbols: std::ops::Range<u32>,
     pub sprites: std::ops::Range<u32>,
     /// Instance range into `Scene::tile_rects` (for the stencil mask).
@@ -160,12 +196,8 @@ pub struct Level {
 
 pub struct Scene {
     pub levels: Vec<Level>,
-    /// Geometry chunks (GPUs cap single buffer size; wgpu's default is
-    /// 256 MB). Blocks reference ranges inside them.
-    pub fills: Vec<Mesh<GpuFill>>,
-    pub pat_fills: Vec<Mesh<GpuPatFill>>,
-    pub pat_lines: Vec<Mesh<GpuPatLine>>,
-    pub lines: Vec<Mesh<GpuLine>>,
+    /// The tiles, for building blocks' fills and lines on demand.
+    pub source: std::sync::Arc<TileSource>,
     pub symbols: Vec<GpuSymbol>,
     pub sprites: Vec<GpuSprite>,
     /// Tile squares in world units (x0, y0, x1, y1), for coverage masks.
@@ -228,6 +260,11 @@ struct TileOut {
     features: usize,
     places: Vec<Place>,
     raster: Option<TileRaster>,
+    /// The tile has depth areas.
+    has_depth: bool,
+    /// The routing geometry of a tile without depth areas, kept so the tile
+    /// can be rasterised again if the whole chart turns out to have none.
+    no_depth: Option<Depths>,
     /// Lock gate positions (world units), top zoom level only.
     gates: Vec<[f64; 2]>,
     /// Two-way route part outlines (feature id, world units).
@@ -280,7 +317,110 @@ impl Xf {
     }
 }
 
-pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
+/// What `process_tile` produces: the fills and lines (streamed in per
+/// block), or everything else (labels, icons, places, routing data; for the
+/// whole chart at load).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Geometry,
+    Extras,
+}
+
+/// The chart's tiles, kept so blocks' geometry can be built when they come
+/// into view (MBTiles tiles stay compressed in memory).
+pub struct TileSource {
+    refs: Vec<TileRef>,
+    zmax: u32,
+    origin: (u32, u32),
+    /// Per level, per block: indices into `refs`, in drawing order.
+    blocks: Vec<Vec<Vec<usize>>>,
+    /// Top-level tiles by position relative to the origin, for routing.
+    top: HashMap<(i64, i64), usize>,
+}
+
+/// One block's fills and lines, ready for the GPU. Draw ranges index the
+/// block's own meshes.
+pub struct BlockGeo {
+    pub fills: Chunked<GpuFill>,
+    pub pat_fills: Chunked<GpuPatFill>,
+    pub pat_lines: Chunked<GpuPatLine>,
+    pub lines: Chunked<GpuLine>,
+}
+
+impl BlockGeo {
+    pub fn bytes(&self) -> usize {
+        self.fills.bytes() + self.pat_fills.bytes() + self.pat_lines.bytes() + self.lines.bytes()
+    }
+}
+
+pub struct Chunked<V> {
+    pub meshes: Vec<Mesh<V>>,
+    pub ranges: Vec<DrawRange>,
+}
+
+impl<V> Chunked<V> {
+    fn bytes(&self) -> usize {
+        self.meshes.iter().map(Mesh::bytes).sum()
+    }
+}
+
+impl TileSource {
+    fn xf(&self, t: &TileRef) -> Xf {
+        let d = self.zmax - t.z;
+        Xf {
+            off: [
+                (((t.x << d) - self.origin.0) as f64 * TILE) as f32,
+                (((t.y << d) - self.origin.1) as f64 * TILE) as f32,
+            ],
+            k: (1u32 << d) as f32,
+        }
+    }
+
+    fn top_data(&self, x: i64, y: i64) -> Option<Vec<u8>> {
+        self.refs[*self.top.get(&(x, y))?].data.read().ok()
+    }
+
+    /// Tessellates the fills and lines of block `bi` of level `li`.
+    pub fn build_block(&self, portrayal: PortrayalRef, li: usize, bi: usize) -> BlockGeo {
+        let outs: Vec<TileOut> = self.blocks[li][bi]
+            .par_iter()
+            .filter_map(|&ri| {
+                let t = &self.refs[ri];
+                let data = t.data.read().ok()?;
+                process_tile(&data, self.xf(t), t.level as u8, portrayal, false, (t.z, t.x, t.y), Want::Geometry).ok()
+            })
+            .collect();
+        let mut fill_prios: BTreeMap<u16, Vec<VertexBuffers<GpuFill, u32>>> = BTreeMap::new();
+        let mut pf_prios: BTreeMap<u16, Vec<VertexBuffers<GpuPatFill, u32>>> = BTreeMap::new();
+        let mut pl_prios: BTreeMap<u16, Vec<VertexBuffers<GpuPatLine, u32>>> = BTreeMap::new();
+        let mut line_prios: BTreeMap<u16, Vec<VertexBuffers<GpuLine, u32>>> = BTreeMap::new();
+        for o in outs {
+            for (p, vb) in o.fills {
+                fill_prios.entry(p).or_default().push(vb);
+            }
+            for (p, vb) in o.pat_fills {
+                pf_prios.entry(p).or_default().push(vb);
+            }
+            for (p, vb) in o.pat_lines {
+                pl_prios.entry(p).or_default().push(vb);
+            }
+            for (p, vb) in o.lines {
+                line_prios.entry(p).or_default().push(vb);
+            }
+        }
+        fn chunked<V: Copy>(prios: BTreeMap<u16, Vec<VertexBuffers<V, u32>>>) -> Chunked<V> {
+            let mut c = Chunks::new();
+            let ranges = c.append(prios);
+            Chunked { meshes: c.chunks, ranges }
+        }
+        BlockGeo { fills: chunked(fill_prios), pat_fills: chunked(pf_prios), pat_lines: chunked(pl_prios), lines: chunked(line_prios) }
+    }
+}
+
+/// Reads every tile once for the chart's labels, icons, named places and
+/// routing grid. Fills and lines are left out: `TileSource::build_block`
+/// makes them per block as the view needs them.
+pub fn load_with(src: &Path, portrayal: PortrayalRef) -> anyhow::Result<Scene> {
     let mut found = tiles::find(src)?;
     let zmax = found.last().unwrap().0;
 
@@ -310,8 +450,10 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
             })
         })
         .collect();
+    let mut source = TileSource { refs, zmax, origin: (ox, oy), blocks: Vec::new(), top: HashMap::new() };
 
-    let outs: Vec<(usize, TileOut)> = refs
+    let outs: Vec<(usize, TileOut)> = source
+        .refs
         .par_iter()
         .enumerate()
         .filter_map(|(i, t)| {
@@ -322,15 +464,7 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
                     return None;
                 }
             };
-            let d = zmax - t.z;
-            let xf = Xf {
-                off: [
-                    (((t.x << d) - ox) as f64 * TILE) as f32,
-                    (((t.y << d) - oy) as f64 * TILE) as f32,
-                ],
-                k: (1u32 << d) as f32,
-            };
-            match process_tile(&data, xf, t.level as u8, icons, t.z == zmax) {
+            match process_tile(&data, source.xf(t), t.level as u8, portrayal, t.z == zmax, (t.z, t.x, t.y), Want::Extras) {
                 Ok(o) => Some((i, o)),
                 Err(e) => {
                     eprintln!("skipping {}: {e}", t.data.describe(t.z, t.x, t.y));
@@ -340,11 +474,21 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
         })
         .collect();
 
+    // A chart with no depth areas at all (OpenStreetMap data): route over
+    // everything that isn't land, as water of unknown depth.
+    let mut outs = outs;
+    let assumed_depth = !outs.iter().any(|(_, o)| o.has_depth);
+    for (_, o) in outs.iter_mut() {
+        if let Some(d) = o.no_depth.take().filter(|_| assumed_depth) {
+            o.raster = Some(d.rasterize_with(route::CELLS, true, true));
+        }
+    }
+
     // Group tiles into blocks per level.
     let mut block_map: BTreeMap<(usize, u32, u32), Vec<usize>> = BTreeMap::new();
     let mut out_of: HashMap<usize, usize> = HashMap::new(); // ref index -> outs index
     for (oi, (ri, _)) in outs.iter().enumerate() {
-        let t = &refs[*ri];
+        let t = &source.refs[*ri];
         block_map.entry((t.level, t.x >> BLOCK_SHIFT, t.y >> BLOCK_SHIFT)).or_default().push(*ri);
         out_of.insert(*ri, oi);
     }
@@ -357,10 +501,7 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
             blocks: Vec::new(),
         })
         .collect();
-    let mut fills = Chunks::new();
-    let mut pat_fills = Chunks::new();
-    let mut pat_lines = Chunks::new();
-    let mut lines = Chunks::new();
+    source.blocks = vec![Vec::new(); levels.len()];
     let mut symbols = Vec::new();
     let mut sprites = Vec::new();
     let mut tile_rects = Vec::new();
@@ -375,16 +516,12 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
     for ((li, _, _), members) in block_map {
         let d = zmax - levels[li].zoom;
         let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        let mut fill_prios: BTreeMap<u16, Vec<VertexBuffers<GpuFill, u32>>> = BTreeMap::new();
-        let mut pf_prios: BTreeMap<u16, Vec<VertexBuffers<GpuPatFill, u32>>> = BTreeMap::new();
-        let mut pl_prios: BTreeMap<u16, Vec<VertexBuffers<GpuPatLine, u32>>> = BTreeMap::new();
-        let mut line_prios: BTreeMap<u16, Vec<VertexBuffers<GpuLine, u32>>> = BTreeMap::new();
         let sym_start = symbols.len() as u32;
         let mut block_sprites: Vec<(u16, GpuSprite)> = Vec::new();
         let rect_start = tile_rects.len() as u32;
         let mut tiles = Vec::new();
-        for ri in members {
-            let t = &refs[ri];
+        for &ri in &members {
+            let t = &source.refs[ri];
             let mut o = outs[out_of[&ri]].take().unwrap();
             if let Some(r) = o.raster.take() {
                 rasters.push((((t.x - ox) as usize, (t.y - oy) as usize), r));
@@ -402,18 +539,6 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
             tile_rects.push(r);
             tiles.push((t.x, t.y));
             feature_count += o.features;
-            for (p, vb) in o.fills {
-                fill_prios.entry(p).or_default().push(vb);
-            }
-            for (p, vb) in o.pat_fills {
-                pf_prios.entry(p).or_default().push(vb);
-            }
-            for (p, vb) in o.pat_lines {
-                pl_prios.entry(p).or_default().push(vb);
-            }
-            for (p, vb) in o.lines {
-                line_prios.entry(p).or_default().push(vb);
-            }
             symbols.extend(o.symbols);
             block_sprites.extend(o.sprites);
             labels.extend(o.labels);
@@ -422,13 +547,15 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
         block_sprites.sort_by_key(|s| s.0);
         let spr_start = sprites.len() as u32;
         sprites.extend(block_sprites.into_iter().map(|s| s.1));
+        source.blocks[li].push(members);
         levels[li].blocks.push(Block {
             bbox,
             tiles,
-            fills: fills.append(fill_prios),
-            pat_fills: pat_fills.append(pf_prios),
-            pat_lines: pat_lines.append(pl_prios),
-            lines: lines.append(line_prios),
+            fills: Vec::new(),
+            pat_fills: Vec::new(),
+            pat_lines: Vec::new(),
+            lines: Vec::new(),
+            resident: false,
             symbols: sym_start..symbols.len() as u32,
             sprites: spr_start..sprites.len() as u32,
             rects: rect_start..tile_rects.len() as u32,
@@ -438,6 +565,7 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
 
     // Depth grid, with lock chambers opened up between lock gates.
     let mut depth = DepthGrid::new((mx - ox) as usize, (my - oy) as usize, rasters);
+    depth.assumed_depth = assumed_depth;
     {
         let proj = Proj { zoom: zmax, origin: (ox, oy) };
         let metres_per_unit = move |w: [f64; 2]| {
@@ -453,21 +581,33 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
     if !twrtpt.is_empty() {
         eprintln!("two-way route parts: {filled} of {} areas closed and filled", twrtpt.len());
     }
-    // Keep the top level's tile bytes (MBTiles: still compressed) so the
-    // route planner can rasterise a few of them finer on demand.
-    let tile_count = refs.len();
-    let top: HashMap<(i64, i64), TileData> = refs
-        .into_iter()
-        .filter(|t| t.z == zmax)
-        .map(|t| (((t.x - ox) as i64, (t.y - oy) as i64), t.data))
+    // The route planner rasterises a few top-level tiles finer on demand…
+    let tile_count = source.refs.len();
+    source.top = source
+        .refs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.z == zmax)
+        .map(|(i, t)| (((t.x - ox) as i64, (t.y - oy) as i64), i))
         .collect();
+    let source = std::sync::Arc::new(source);
+    // …or takes their outlines, for checking a narrow passage exactly.
+    let tiles = source.clone();
+    depth.shapes = Some(Box::new(move |(tx, ty), w, h| {
+        let shapes: Vec<crate::mesh::Shapes> = (0..h as i64)
+            .flat_map(|dy| (0..w as i64).map(move |dx| (tx + dx, ty + dy)))
+            .filter_map(|(x, y)| shapes_tile(&tiles.top_data(x, y)?, [x as f64 * TILE, y as f64 * TILE], assumed_depth).ok())
+            .collect();
+        (!shapes.is_empty()).then_some(shapes)
+    }));
+    let tiles = source.clone();
     depth.refine = Some(Box::new(move |(tx, ty), w, h, n| {
         let rasters: Vec<((usize, usize), TileRaster)> = (0..h as i64)
             .flat_map(|dy| (0..w as i64).map(move |dx| (dx, dy)))
             .collect::<Vec<_>>()
             .par_iter()
             .filter_map(|&(dx, dy)| {
-                let data = top.get(&(tx + dx, ty + dy))?.read().ok()?;
+                let data = tiles.top_data(tx + dx, ty + dy)?;
                 Some(((dx as usize, dy as usize), raster_tile(&data, n).ok()?))
             })
             .collect();
@@ -476,10 +616,7 @@ pub fn load(src: &Path, icons: Option<&Icons>) -> anyhow::Result<Scene> {
 
     Ok(Scene {
         levels,
-        fills: fills.chunks,
-        pat_fills: pat_fills.chunks,
-        pat_lines: pat_lines.chunks,
-        lines: lines.chunks,
+        source,
         symbols,
         sprites,
         tile_rects,
@@ -559,6 +696,11 @@ const EXT: f32 = 4096.0;
 /// Just the depth raster of one top-level tile, at `n`×`n` cells (no
 /// geometry, locks or two-way route areas): for refining routes.
 fn raster_tile(data: &[u8], n: usize) -> anyhow::Result<TileRaster> {
+    Ok(depths_of(data)?.rasterize_with(n, false, false))
+}
+
+/// The depth-relevant geometry of one top-level tile.
+fn depths_of(data: &[u8]) -> anyhow::Result<Depths> {
     let mut d = Depths::default();
     for layer in &mvt::decode_tile(data)? {
         let k = EXT / layer.extent as f32;
@@ -568,21 +710,58 @@ fn raster_tile(data: &[u8], n: usize) -> anyhow::Result<TileRaster> {
             d.collect(&layer.name, f, &parts);
         }
     }
-    Ok(d.rasterize(n))
+    Ok(d)
 }
 
-fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: bool) -> anyhow::Result<TileOut> {
+/// The same as outlines in world units, for the tile whose north-west
+/// corner is at `origin`: what `rasterize_with` draws, undrawn. With
+/// `water`, the chart has no depths and all that is not land is water.
+fn shapes_tile(data: &[u8], origin: [f64; 2], water: bool) -> anyhow::Result<crate::mesh::Shapes> {
+    let d = depths_of(data)?;
+    let k = TILE / EXT as f64;
+    let pt = |p: &[f32; 2]| [origin[0] + p[0] as f64 * k, origin[1] + p[1] as f64 * k];
+    let rings = |r: &Vec<Vec<[f32; 2]>>| -> Vec<Vec<[f64; 2]>> { r.iter().map(|l| l.iter().map(pt).collect()).collect() };
+    Ok(crate::mesh::Shapes {
+        min: origin,
+        max: [origin[0] + TILE, origin[1] + TILE],
+        areas: d.areas.iter().map(|(c, r)| (*c, rings(r))).collect(),
+        land: d.land.iter().map(rings).collect(),
+        walls: d.walls.iter().map(|(r, poly)| (rings(r), *poly)).collect(),
+        hazards: d.hazards.iter().map(|(c, p)| (*c, pt(p))).collect(),
+        marks: d.marks.iter().map(pt).collect(),
+        water,
+    })
+}
+
+fn process_tile(
+    data: &[u8],
+    xf: Xf,
+    level: u8,
+    portrayal: PortrayalRef,
+    raster: bool,
+    #[cfg_attr(not(feature = "s101"), allow(unused_variables))] tile: (u32, u32, u32),
+    want: Want,
+) -> anyhow::Result<TileOut> {
+    let (geometry, extras) = (want == Want::Geometry, want == Want::Extras);
     let layers = mvt::decode_tile(data)?;
     let mut out = TileOut::default();
     let mut depth = raster.then(Depths::default);
     let mut fill_tess = FillTessellator::new();
     let mut stroke_tess = StrokeTessellator::new();
+    let icons = match portrayal {
+        PortrayalRef::Mapbox(ic) => Some(ic),
+        _ => None,
+    };
+    #[cfg(feature = "s101")]
+    let mut s101_outs: HashMap<(usize, usize), Vec<crate::s101::Out>> = match portrayal {
+        PortrayalRef::S101(s) => s.portray(&layers, tile).into_iter().map(|(l, f, o)| ((l, f), o)).collect(),
+        _ => HashMap::new(),
+    };
 
-    for layer in &layers {
+    for (li, layer) in layers.iter().enumerate() {
         // Normalise to 4096 units per tile whatever the layer's extent.
         let k = EXT / layer.extent as f32;
-        for f in &layer.features {
-            let mut draws = style::style(&layer.name, f);
+        for (fi, f) in layer.features.iter().enumerate() {
             let parts: Vec<Vec<[f32; 2]>> = f
                 .parts
                 .iter()
@@ -591,11 +770,21 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
             if let Some(d) = depth.as_mut() {
                 d.collect(&layer.name, f, &parts);
             }
-            if let Some(name) = f.str("OBJNAM").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(name) = f.str("OBJNAM").map(str::trim).filter(|s| !s.is_empty() && extras) {
                 if let Some(p) = place_anchor(f.geom_type, &parts) {
                     out.places.push(Place { name: name.to_string(), kind: search::kind_of(&layer.name), pos: xf.apply(p) });
                 }
             }
+            #[cfg(not(feature = "s101"))]
+            let _ = (li, fi);
+            let mut draws = match portrayal {
+                #[cfg(feature = "s101")]
+                PortrayalRef::S101(_) => {
+                    let Some(outs) = s101_outs.remove(&(li, fi)) else { continue };
+                    emit_s101(outs, f.geom_type, &parts, xf, level, &mut out, &mut fill_tess, &mut stroke_tess)
+                }
+                _ => style::style(&layer.name, f),
+            };
             // With a style and sprites available, their icons and patterns
             // replace the built-in placeholder shapes and dashes.
             let mut n_icons = 0;
@@ -623,7 +812,7 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
                         }
                         n_icons += 1;
                     }
-                    if let (false, Some(path)) = (hits.is_empty(), line_path(&parts, false, xf)) {
+                    if let (true, Some(path)) = (geometry && !hits.is_empty(), geometry.then(|| line_path(&parts, false, xf)).flatten()) {
                         let opts = StrokeOptions::tolerance(0.1)
                             .with_line_width(1.0)
                             .with_line_join(LineJoin::MiterClip)
@@ -661,7 +850,7 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
                         draws.retain(|d| !matches!(d, Draw::Fill { .. }));
                         n_icons += 1;
                     }
-                    if let (false, Some(path)) = (hits.is_empty(), polygon_path(&parts, xf)) {
+                    if let (true, Some(path)) = (geometry && !hits.is_empty(), geometry.then(|| polygon_path(&parts, xf)).flatten()) {
                         for (order, zr, icon) in hits {
                             let vb = out.pat_fills.entry(order).or_insert_with(VertexBuffers::new);
                             let _ = fill_tess.tessellate_path(
@@ -692,6 +881,9 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
                             let Some(icon) = ic.sprites.icons.get(hit.name) else { return };
                             for p in &pts {
                                 n_icons += 1;
+                                if !extras {
+                                    continue;
+                                }
                                 out.sprites.push((
                                     hit.order,
                                     GpuSprite {
@@ -718,6 +910,8 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
 
             for draw in draws {
                 match draw {
+                    Draw::Fill { .. } | Draw::Stroke { .. } if !geometry => {}
+                    Draw::Symbol { .. } | Draw::Label { .. } if !extras => {}
                     Draw::Fill { prio, color } if f.geom_type == GeomType::Polygon => {
                         let path = polygon_path(&parts, xf);
                         let Some(path) = path else { continue };
@@ -777,6 +971,7 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
                                 prio,
                                 min_zoom,
                                 offset: lo,
+                                align: if lo == [0.0, 0.0] { [0.5, 0.5] } else { [0.0, 0.5] },
                                 level,
                             });
                         }
@@ -805,8 +1000,107 @@ fn process_tile(data: &[u8], xf: Xf, level: u8, icons: Option<&Icons>, raster: b
             })
             .collect();
         out.raster = Some(d.rasterize(route::CELLS));
+        out.has_depth = !d.areas.is_empty();
+        if !out.has_depth {
+            out.no_depth = Some(d);
+        }
     }
     Ok(out)
+}
+
+/// Adds an S-101 feature's sprites, patterns and labels to `out`, and returns
+/// its fills and strokes for the shared drawing code.
+#[cfg(feature = "s101")]
+#[allow(clippy::too_many_arguments)]
+fn emit_s101(
+    outs: Vec<crate::s101::Out>,
+    gt: GeomType,
+    parts: &[Vec<[f32; 2]>],
+    xf: Xf,
+    level: u8,
+    out: &mut TileOut,
+    fill_tess: &mut FillTessellator,
+    stroke_tess: &mut StrokeTessellator,
+) -> Vec<Draw> {
+    use crate::s101::Out;
+    let anchors = || -> Vec<[f32; 2]> {
+        if gt == GeomType::Point { point_anchors(gt, parts) } else { place_anchor(gt, parts).into_iter().collect() }
+    };
+    let mut draws = Vec::new();
+    for o in outs {
+        match o {
+            Out::Fill { prio, color } => draws.push(Draw::Fill { prio, color }),
+            Out::Stroke { prio, color, width, dash } => draws.push(Draw::Stroke { prio, color, width, dash }),
+            Out::Sprite { order, icon, rotate, scale, min_zoom } => {
+                for p in anchors() {
+                    out.sprites.push((
+                        order,
+                        GpuSprite {
+                            pos: xf.apply(p),
+                            uv_day: icon.uv_day,
+                            uv_night: icon.uv_night,
+                            size_day: icon.size_day,
+                            size_night: icon.size_night,
+                            scale: [scale; 3],
+                            rotate,
+                            zoom_range: [min_zoom, 30.0],
+                        },
+                    ));
+                }
+            }
+            Out::Label { runs, color, prio, min_zoom, offset, align } => {
+                for p in anchors() {
+                    out.labels.push(Label { pos: xf.apply(p), runs: runs_clone(&runs), color, prio, min_zoom, offset, align, level });
+                }
+            }
+            Out::PatFill { order, icon, min_zoom } if gt == GeomType::Polygon => {
+                let Some(path) = polygon_path(parts, xf) else { continue };
+                let vb = out.pat_fills.entry(order).or_insert_with(VertexBuffers::new);
+                let _ = fill_tess.tessellate_path(
+                    &path,
+                    &FillOptions::tolerance(0.25).with_fill_rule(FillRule::EvenOdd),
+                    &mut BuffersBuilder::new(vb, |v: FillVertex| GpuPatFill {
+                        pos: v.position().to_array(),
+                        uv_day: icon.uv_day,
+                        uv_night: icon.uv_night,
+                        size_day: icon.size_day,
+                        size_night: icon.size_night,
+                        zoom_range: [min_zoom, 30.0],
+                    }),
+                );
+            }
+            Out::PatFill { .. } => {}
+            Out::PatLine { order, icon, width, min_zoom } => {
+                let Some(path) = line_path(parts, gt == GeomType::Polygon, xf) else { continue };
+                let opts = StrokeOptions::tolerance(0.1)
+                    .with_line_width(1.0)
+                    .with_line_join(LineJoin::MiterClip)
+                    .with_miter_limit(2.0)
+                    .with_line_cap(LineCap::Butt);
+                let vb = out.pat_lines.entry(order).or_insert_with(VertexBuffers::new);
+                let _ = stroke_tess.tessellate_path(
+                    &path,
+                    &opts,
+                    &mut BuffersBuilder::new(vb, |v: StrokeVertex| GpuPatLine {
+                        pos: v.position_on_path().to_array(),
+                        normal: v.normal().to_array(),
+                        advance: v.advancement(),
+                        side: if v.side() == lyon::tessellation::Side::Positive { 0.0 } else { 1.0 },
+                        width: [width; 4],
+                        uv_day: icon.uv_day,
+                        uv_night: icon.uv_night,
+                        size_day: icon.size_day,
+                        size_night: icon.size_night,
+                        zoom_range: [min_zoom, 30.0],
+                    }),
+                );
+            }
+        }
+    }
+    if draws.is_empty() {
+        out.features += 1;
+    }
+    draws
 }
 
 /// Depth-relevant geometry of one tile, in tile units.
@@ -819,6 +1113,14 @@ struct Depths {
     walls: Vec<(Vec<Vec<[f32; 2]>>, bool)>,
     /// Point hazards with their depth code (0 = unknown / dries).
     hazards: Vec<(u8, [f32; 2])>,
+    /// Buoys, piles and mooring posts: put where boats pass, so no
+    /// obstacle on the planning grid (a cell is as wide as many a pair of
+    /// them stands apart); the finished route is moved off them instead
+    /// (`route::keep_off`), and they are in the way where a narrow passage
+    /// is looked at closely.
+    marks: Vec<[f32; 2]>,
+    /// Beacons (also among `hazards`): kept off in the same way.
+    beacons: Vec<[f32; 2]>,
     /// Fairway areas and recommended tracks / navigation lines.
     fairways: Vec<Vec<Vec<[f32; 2]>>>,
     tracks: Vec<Vec<Vec<[f32; 2]>>>,
@@ -855,9 +1157,17 @@ impl Depths {
                 self.tracks.push(parts.to_vec())
             }
             "SLCONS" if gt != GeomType::Point => self.walls.push((parts.to_vec(), gt == GeomType::Polygon)),
+            // A route does not run over a buoy, a pile or a mooring post,
+            // wherever it floats or stands.
+            "BOYS" | "PILPNT" | "MORFAC" if gt == GeomType::Point => {
+                self.marks.extend(parts.iter().filter_map(|p| p.first().copied()))
+            }
             // Fixed structures (lighthouses and beacons, often standing in
             // the water off a point) block their cell like islets do.
             "UWTROC" | "OBSTRN" | "WRECKS" | "LNDARE_POINT" | "SLCONS" | "LIGHTHOUSES" | "BEACONS" if gt == GeomType::Point => {
+                if layer == "BEACONS" {
+                    self.beacons.extend(parts.iter().filter_map(|p| p.first().copied()));
+                }
                 let code = if matches!(layer, "LNDARE_POINT" | "SLCONS" | "LIGHTHOUSES" | "BEACONS") {
                     0
                 } else {
@@ -873,9 +1183,21 @@ impl Depths {
         }
     }
 
-    /// The tile's depth raster at `n`×`n` cells.
+    /// The tile's depth raster at `n`×`n` cells, for the planner's grid.
     fn rasterize(&self, n: usize) -> TileRaster {
+        self.rasterize_with(n, false, true)
+    }
+
+    /// With `water`, cells outside land start as water of unknown depth
+    /// (deep enough for any draught) instead of no water. With `mark`, the
+    /// cells that hold deeper water than they show are marked as candidates
+    /// for narrow passages (`DepthGrid::candidate`); the cells themselves
+    /// come out the same.
+    fn rasterize_with(&self, n: usize, water: bool, mark: bool) -> TileRaster {
         let mut r = TileRaster::with_cells(n);
+        if water {
+            r.cells.fill(route::depth_code(f64::MAX));
+        }
         for (code, rings) in &self.areas {
             r.fill(rings, |c| *c = (*c).max(*code));
         }
@@ -897,15 +1219,59 @@ impl Depths {
             if *poly {
                 r.fill(parts, |c| *c = 0);
             }
+        }
+        // The deepest water anywhere inside each cell, as far as cheaply
+        // known: what its centre showed before thin structures were drawn
+        // over it…
+        let mut inside = mark.then(|| {
+            let mut m = TileRaster::with_cells(n);
+            for (o, c) in m.cells.iter_mut().zip(r.cells.iter()) {
+                *o = c & route::DEPTH;
+            }
+            m
+        });
+        for (parts, poly) in &self.walls {
             for p in parts {
                 r.stroke(p, *poly, |c| *c = 0);
             }
         }
+        let hazard = |c: &mut u8, code: u8| {
+            let d = (*c & route::DEPTH).min(code);
+            *c = if d == 0 { 0 } else { d | (*c & route::WATERWAY) };
+        };
         for (code, p) in &self.hazards {
-            r.point(*p, |c| {
-                let d = (*c & route::DEPTH).min(*code);
-                *c = if d == 0 { 0 } else { d | (*c & route::WATERWAY) };
-            });
+            r.point(*p, |c| hazard(c, *code));
+        }
+        // Buoys and posts only on a finer raster than the planning grid,
+        // and no wider than a cell of it: they stand at the edge of the
+        // water they mark.
+        for p in self.marks.iter().filter(|_| !mark) {
+            r.point(*p, |c| hazard(c, 0));
+        }
+        if let Some(m) = &mut inside {
+            // …or a depth area whose edge passes through it (the coast of a
+            // chart with no depths, where all else is water).
+            for (code, rings) in &self.areas {
+                for ring in rings {
+                    m.trace(ring, true, |c| *c = (*c).max(*code));
+                }
+            }
+            if water {
+                let deep = route::depth_code(f64::MAX);
+                for ring in self.land.iter().flatten() {
+                    m.trace(ring, true, |c| *c = deep);
+                }
+            }
+            // Not where a rock, wreck or beacon stands.
+            for (_, p) in &self.hazards {
+                m.point(*p, |c| *c = 0);
+            }
+            for i in 0..n * n {
+                if m.cells[i] > r.cells[i] & route::DEPTH {
+                    r.mark(i);
+                }
+            }
+            r.marks = self.marks.iter().chain(&self.beacons).map(|p| [p[0] / EXT, p[1] / EXT]).collect();
         }
         r
     }
@@ -1065,4 +1431,56 @@ fn line_path(parts: &[Vec<[f32; 2]>], closed: bool, xf: Xf) -> Option<LyonPath> 
         }
     }
     any.then(|| b.build())
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn collect(d: &mut Depths, layer: &str, geom_type: GeomType, parts: &[Vec<[f32; 2]>]) {
+        let f = mvt::Feature {
+            id: 0,
+            geom_type,
+            parts: Vec::new(),
+            props: [("DRVAL1".to_string(), mvt::Value::Num(10.0))].into_iter().collect(),
+        };
+        d.collect(layer, &f, parts);
+    }
+
+    #[test]
+    fn buoys_and_posts_are_kept_for_the_planner() {
+        // Deep water all over, with a buoy, a pile, a mooring post, a
+        // beacon and a rock in it.
+        let mut d = Depths::default();
+        let sea = vec![vec![[0.0, 0.0], [EXT, 0.0], [EXT, EXT], [0.0, EXT]]];
+        collect(&mut d, "DEPARE", GeomType::Polygon, &sea);
+        let cell = EXT / route::CELLS as f32;
+        let at = |x: usize, y: usize| [(x as f32 + 0.3) * cell, (y as f32 + 0.6) * cell];
+        let all = [("BOYS", (10, 10)), ("PILPNT", (20, 10)), ("MORFAC", (30, 10)), ("BEACONS", (40, 10)), ("UWTROC", (45, 10))];
+        for (layer, (x, y)) in all {
+            collect(&mut d, layer, GeomType::Point, &[vec![at(x, y)]]);
+        }
+        // Only points count.
+        collect(&mut d, "BOYS", GeomType::Line, &[vec![at(50, 10), at(60, 10)]]);
+
+        // The planning grid: beacon and rock block their cell as before;
+        // buoy, pile and post do not (two of them a cell or two apart
+        // would shut the way between them), but all four marks are handed
+        // on, for the route to be kept off them.
+        let n = route::CELLS;
+        let r = d.rasterize(n);
+        for (layer, (x, y)) in all {
+            let open = r.cells[y * n + x] & route::DEPTH != 0;
+            assert_eq!(open, matches!(layer, "BOYS" | "PILPNT" | "MORFAC"), "{layer}");
+        }
+        let mut marks: Vec<[i32; 2]> = r.marks.iter().map(|p| [(p[0] * EXT / cell) as i32, (p[1] * EXT / cell) as i32]).collect();
+        marks.sort();
+        assert_eq!(marks, [[10, 10], [20, 10], [30, 10], [40, 10]]);
+
+        // The finer raster (for measuring a crossing more closely): just
+        // the cell each of the five is in.
+        let k = 4;
+        let f = d.rasterize_with(n * k, false, false);
+        assert_eq!(f.cells.iter().filter(|c| **c & route::DEPTH == 0).count(), all.len());
+    }
 }

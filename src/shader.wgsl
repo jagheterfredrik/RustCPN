@@ -5,7 +5,7 @@ struct Globals {
     zoom: f32,            // web-map zoom level equivalent
     dpr: f32,             // device pixel ratio
     night: f32,           // 1.0 = night sprite sheet
-    palette: array<vec4<f32>, 32>,
+    palette: array<vec4<f32>, 256>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;

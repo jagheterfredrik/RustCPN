@@ -34,7 +34,7 @@ pub const TEXT: u32 = 24;
 pub const WATERTEXT: u32 = 25;
 pub const MAGENTA_T: u32 = 26;
 pub const SOUNDING_SH: u32 = 27;
-pub const PALETTE_LEN: usize = 32;
+pub const PALETTE_LEN: usize = 256;
 
 /// (h, s%, l%, alpha)
 type Hsla = (f32, f32, f32, f32);

@@ -199,14 +199,39 @@ fn decode_geometry(cmds: &[u32], _gt: GeomType) -> Vec<Vec<[i32; 2]>> {
 }
 
 pub fn decode_tile(data: &[u8]) -> anyhow::Result<Vec<Layer>> {
-    let mut layers = Vec::new();
+    let mut layers: Vec<Layer> = Vec::new();
     let mut r = Reader::new(data);
     while !r.done() {
         if let (3, Field::Bytes(lb)) = r.field()? {
-            layers.push(decode_layer(lb)?);
+            add_layer(&mut layers, decode_layer(lb)?);
         }
     }
     Ok(layers)
+}
+
+/// Layers that carry a standard S-57 class under another name: detailed
+/// survey depths come as `HG_DEPARE` / `HG_DEPCNT` where a dataset has them
+/// (in place of `DEPARE` / `DEPCNT`). Of `HG_DEPARE` only the polygons with a
+/// `SYMBOL` are the depth areas to draw; the others are a second, partial set.
+fn alias(layer: &mut Layer) {
+    match layer.name.as_str() {
+        "HG_DEPARE" => {
+            layer.name = "DEPARE".into();
+            layer.features.retain(|f| f.props.contains_key("SYMBOL"));
+        }
+        "HG_DEPCNT" => layer.name = "DEPCNT".into(),
+        _ => {}
+    }
+}
+
+/// Add a decoded layer under its S-57 name, merging it into a layer of the
+/// same name and extent already in the tile.
+fn add_layer(layers: &mut Vec<Layer>, mut layer: Layer) {
+    alias(&mut layer);
+    match layers.iter_mut().find(|l| l.name == layer.name && l.extent == layer.extent) {
+        Some(l) => l.features.append(&mut layer.features),
+        None => layers.push(layer),
+    }
 }
 
 fn decode_layer(b: &[u8]) -> anyhow::Result<Layer> {
@@ -267,4 +292,37 @@ fn decode_layer(b: &[u8]) -> anyhow::Result<Layer> {
         extent,
         features,
     })
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    fn feat(id: u64, props: &[(&str, f64)]) -> Feature {
+        Feature {
+            id,
+            geom_type: GeomType::Polygon,
+            parts: Vec::new(),
+            props: props.iter().map(|(k, v)| (k.to_string(), Value::Num(*v))).collect(),
+        }
+    }
+
+    #[test]
+    fn survey_depth_layers_join_s57_layers() {
+        let mut layers = Vec::new();
+        add_layer(&mut layers, Layer { name: "DEPARE".into(), extent: 4096, features: vec![feat(1, &[("DRVAL1", 3.0)])] });
+        add_layer(
+            &mut layers,
+            Layer {
+                name: "HG_DEPARE".into(),
+                extent: 4096,
+                features: vec![feat(2, &[("DRVAL1", 0.0), ("SYMBOL", 210.0)]), feat(3, &[("DRVAL1", 6.0)])],
+            },
+        );
+        add_layer(&mut layers, Layer { name: "HG_DEPCNT".into(), extent: 4096, features: vec![feat(4, &[("VALDCO", 2.0)])] });
+        let names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["DEPARE", "DEPCNT"]);
+        let ids: Vec<u64> = layers[0].features.iter().map(|f| f.id).collect();
+        assert_eq!(ids, [1, 2], "HG_DEPARE without SYMBOL is dropped");
+    }
 }

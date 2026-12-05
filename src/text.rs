@@ -44,26 +44,51 @@ pub struct Atlas {
 }
 
 fn load_font() -> anyhow::Result<fontdue::Font> {
-    // Medium weight reads much better on a busy chart than Regular.
-    let candidates: &[(&str, u32)] = &[
-        ("/System/Library/Fonts/HelveticaNeue.ttc", 10), // Helvetica Neue Medium
-        ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
-        ("C:\\Windows\\Fonts\\segoeui.ttf", 0),
-    ];
-    for (path, idx) in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let settings = fontdue::FontSettings {
-                collection_index: *idx,
-                scale: 24.0,
-                ..Default::default()
-            };
-            if let Ok(f) = fontdue::Font::from_bytes(bytes, settings) {
+    // A font shipped beside the program (`fonts/*.ttf|otf`) wins; then the
+    // system's. Medium weight reads much better on a busy chart than Regular.
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("fonts"))) {
+        let mut own: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())).collect();
+        own.sort();
+        candidates.extend(own.into_iter().filter(|p| p.extension().is_some_and(|x| x == "ttf" || x == "otf")));
+    }
+    candidates.extend(
+        [
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            // iOS keeps its fonts here.
+            "/System/Library/Fonts/Core/HelveticaNeue.ttc",
+            "/System/Library/Fonts/Core/Helvetica.ttc",
+            "/System/Library/Fonts/Core/Avenir.ttc",
+            "/System/Library/Fonts/CoreUI/SFUI.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+        ]
+        .map(std::path::PathBuf::from),
+    );
+    let load = |bytes: &[u8], idx: u32| {
+        fontdue::Font::from_bytes(bytes, fontdue::FontSettings { collection_index: idx, scale: 24.0, ..Default::default() }).ok()
+    };
+    for path in &candidates {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        // In a collection, take its Medium face if it has one.
+        let mut first = None;
+        for idx in 0..32 {
+            let Some(f) = load(&bytes, idx) else { break };
+            if f.name().is_some_and(|n| n.contains("Medium") && !n.contains("Italic")) {
                 return Ok(f);
             }
+            first.get_or_insert(f);
+        }
+        if let Some(f) = first {
+            return Ok(f);
         }
     }
-    anyhow::bail!("no usable system font found")
+    // Last resort: the font egui ships.
+    eprintln!("text: no system font found; using egui's");
+    let fonts = egui::FontDefinitions::default();
+    let data = fonts.font_data.values().find(|d| load(&d.font, d.index).is_some()).ok_or_else(|| anyhow::anyhow!("no usable font found"))?;
+    load(&data.font, data.index).ok_or_else(|| anyhow::anyhow!("no usable font found"))
 }
 
 /// Physical pixel size key for a logical text size.
@@ -216,12 +241,9 @@ pub fn layout(labels: &[Label], atlas: &Atlas) -> Labels {
         if glyphs.len() == start {
             continue;
         }
-        // Centre on the anchor, or place beside it when an offset is given.
-        let (dx, dy) = if l.offset == [0.0, 0.0] {
-            (-pen / 2.0, -(top + bottom) / 2.0)
-        } else {
-            (l.offset[0] * dpr, l.offset[1] * dpr - (top + bottom) / 2.0)
-        };
+        // The aligned point of the text box sits at the anchor plus offset.
+        let dx = l.offset[0] * dpr - pen * l.align[0];
+        let dy = l.offset[1] * dpr - (top + (bottom - top) * l.align[1]);
         let (dx, dy) = (dx.round(), dy.round());
         for g in &mut glyphs[start..] {
             g.offset[0] += dx;

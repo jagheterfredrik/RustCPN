@@ -43,6 +43,22 @@ pub fn is_mbtiles(path: &Path) -> bool {
     path.is_file() || path.extension().is_some_and(|e| e == "mbtiles")
 }
 
+/// True if `dir` holds a tile pyramid: a numeric zoom folder with `X/Y.mvt` in it.
+pub fn is_tile_dir(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.filter_map(|e| e.ok())
+        .filter(|z| z.file_name().to_str().is_some_and(|n| n.parse::<u32>().is_ok()))
+        .any(|z| {
+            std::fs::read_dir(z.path()).into_iter().flatten().filter_map(|x| x.ok()).take(3).any(|x| {
+                std::fs::read_dir(x.path())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|y| y.ok())
+                    .any(|y| y.path().extension().is_some_and(|e| e == "mvt"))
+            })
+        })
+}
+
 /// All tiles at every zoom level, lowest zoom first.
 pub fn find(path: &Path) -> anyhow::Result<Vec<Level>> {
     let out = if is_mbtiles(path) { find_mbtiles(path)? } else { find_dir(path)? };

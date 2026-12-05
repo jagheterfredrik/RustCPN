@@ -15,7 +15,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::lod::FramePlan;
-use crate::scene::{DrawRange, GpuFill, GpuLine, GpuPatFill, GpuPatLine, GpuSprite, GpuSymbol, Scene};
+use crate::scene::{BlockGeo, Chunked, DrawRange, GpuFill, GpuLine, GpuPatFill, GpuPatLine, GpuSprite, GpuSymbol, Scene};
 use crate::style::PALETTE_LEN;
 use crate::sprites;
 use crate::text::{self, Atlas, GpuGlyph, Labels};
@@ -162,17 +162,17 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
 
     rect_buf: wgpu::Buffer,
-    pat_fills: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
-    pat_lines: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    pat_fills: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    pat_lines: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
     sprite_buf: wgpu::Buffer,
     sprite_bg: wgpu::BindGroup,
     sprite_layout: wgpu::BindGroupLayout,
     sprite_sampler: wgpu::Sampler,
-    sprite_dir: Option<std::path::PathBuf>,
+    sprite_src: SpriteSource,
 
     /// (vertex buffer, index buffer, index count) per chunk, in draw order.
-    fills: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
-    lines: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    fills: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    lines: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
     sym_buf: wgpu::Buffer,
     glyph_buf: wgpu::Buffer,
     glyph_count: u32,
@@ -192,6 +192,84 @@ fn buffer<T: Pod>(device: &wgpu::Device, label: &str, data: &[T], usage: wgpu::B
         contents: &bytes,
         usage,
     })
+}
+
+/// GPU buffers for a scene's static geometry.
+struct SceneBufs {
+    /// (vertex buffer, index buffer, index count) per chunk, in draw order.
+    fills: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    lines: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    pat_fills: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    pat_lines: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    sym_buf: wgpu::Buffer,
+    rect_buf: wgpu::Buffer,
+    sprite_buf: wgpu::Buffer,
+}
+
+impl SceneBufs {
+    /// The scene's instance data. Fills and lines start empty: blocks are
+    /// uploaded into slots as they stream in (`Renderer::upload_block`).
+    fn new(device: &wgpu::Device, scene: &Scene) -> Self {
+        use wgpu::BufferUsages as U;
+        SceneBufs {
+            fills: Vec::new(),
+            lines: Vec::new(),
+            pat_fills: Vec::new(),
+            pat_lines: Vec::new(),
+            sym_buf: buffer(device, "symbols", &scene.symbols, U::VERTEX),
+            rect_buf: buffer(device, "tile rects", &scene.tile_rects, U::VERTEX),
+            sprite_buf: buffer(device, "sprites", &scene.sprites, U::VERTEX),
+        }
+    }
+}
+
+/// A block's fills and lines on the GPU: its slots per kind, the draw ranges
+/// pointing into them, and their size.
+pub struct GpuBlock {
+    pub fills: Vec<DrawRange>,
+    pub pat_fills: Vec<DrawRange>,
+    pub pat_lines: Vec<DrawRange>,
+    pub lines: Vec<DrawRange>,
+    pub bytes: usize,
+}
+
+/// Puts `c`'s meshes into free slots of `slots` and returns its ranges
+/// renumbered to those slots.
+fn upload_chunked<V: Pod>(device: &wgpu::Device, name: &str, slots: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>, c: &Chunked<V>) -> Vec<DrawRange> {
+    let ids: Vec<u32> = c
+        .meshes
+        .iter()
+        .map(|m| {
+            // An empty mesh has no ranges: it needs no slot.
+            if m.indices.is_empty() {
+                return u32::MAX;
+            }
+            let b = Some((
+                buffer(device, name, &m.vertices, wgpu::BufferUsages::VERTEX),
+                buffer(device, name, &m.indices, wgpu::BufferUsages::INDEX),
+                m.indices.len() as u32,
+            ));
+            match slots.iter().position(Option::is_none) {
+                Some(i) => {
+                    slots[i] = b;
+                    i as u32
+                }
+                None => {
+                    slots.push(b);
+                    (slots.len() - 1) as u32
+                }
+            }
+        })
+        .collect();
+    c.ranges.iter().map(|r| DrawRange { chunk: ids[r.chunk as usize], indices: r.indices.clone() }).collect()
+}
+
+fn free_ranges(slots: &mut [Option<(wgpu::Buffer, wgpu::Buffer, u32)>], ranges: &[DrawRange]) {
+    for r in ranges {
+        if let Some(s) = slots.get_mut(r.chunk as usize) {
+            *s = None;
+        }
+    }
 }
 
 fn stencil_target(device: &wgpu::Device, width: u32, height: u32, samples: u32) -> wgpu::TextureView {
@@ -433,7 +511,7 @@ impl Renderer {
         size: (u32, u32),
         dpr: f32,
         scene: &Scene,
-        sprite_dir: Option<std::path::PathBuf>,
+        sprite_src: SpriteSource,
         opts: GpuOptions,
     ) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
@@ -565,16 +643,9 @@ impl Renderer {
             cache: None,
         });
         let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
-        let fill_b: usize = scene.fills.iter().map(|m| m.bytes()).sum();
-        let line_b: usize = scene.lines.iter().map(|m| m.bytes()).sum();
-        let geo = fill_b + line_b + std::mem::size_of_val(&scene.symbols[..]);
         eprintln!(
-            "VRAM: geometry {:.1} MB (fills {:.1} in {} chunks, lines {:.1} in {} chunks), chart cache + MSAA {:.1} MB at {}x{}",
-            mb(geo),
-            mb(fill_b),
-            scene.fills.len(),
-            mb(line_b),
-            scene.lines.len(),
+            "VRAM: symbols and icons {:.1} MB (fills and lines stream in per block), chart cache + MSAA {:.1} MB at {}x{}",
+            mb(std::mem::size_of_val(&scene.symbols[..]) + std::mem::size_of_val(&scene.sprites[..])),
             mb(cache.bytes()),
             cache.width,
             cache.height,
@@ -664,51 +735,13 @@ impl Renderer {
                 },
             ],
         });
-        let sprite_bg = build_sprites(&device, &queue, &sprite_layout, &sprite_sampler, sprite_dir.as_deref(), dpr)?;
+        let sprite_bg = build_sprites(&device, &queue, &sprite_layout, &sprite_sampler, &sprite_src, dpr)?;
 
         // --- pipelines
         let pipes = Pipelines::new(&device, format, msaa, &globals_layout, &sprite_layout, &atlas_layout);
 
         // --- static geometry
-        use wgpu::BufferUsages as U;
-        let fills = scene
-            .fills
-            .iter()
-            .map(|m| {
-                (
-                    buffer(&device, "fill vb", &m.vertices, U::VERTEX),
-                    buffer(&device, "fill ib", &m.indices, U::INDEX),
-                    m.indices.len() as u32,
-                )
-            })
-            .collect();
-        let lines = scene
-            .lines
-            .iter()
-            .map(|m| {
-                (
-                    buffer(&device, "line vb", &m.vertices, U::VERTEX),
-                    buffer(&device, "line ib", &m.indices, U::INDEX),
-                    m.indices.len() as u32,
-                )
-            })
-            .collect();
-        let sym_buf = buffer(&device, "symbols", &scene.symbols, U::VERTEX);
-        let rect_buf = buffer(&device, "tile rects", &scene.tile_rects, U::VERTEX);
-        let sprite_buf = buffer(&device, "sprites", &scene.sprites, U::VERTEX);
-        let chunk_bufs = |name: &str, vb: Vec<(&[u8], &[u32])>| -> Vec<(wgpu::Buffer, wgpu::Buffer, u32)> {
-            vb.into_iter()
-                .map(|(v, i)| (buffer(&device, name, v, U::VERTEX), buffer(&device, name, i, U::INDEX), i.len() as u32))
-                .collect()
-        };
-        let pat_fills = chunk_bufs(
-            "pattern fills",
-            scene.pat_fills.iter().map(|m| (bytemuck::cast_slice(&m.vertices[..]), &m.indices[..])).collect(),
-        );
-        let pat_lines = chunk_bufs(
-            "pattern lines",
-            scene.pat_lines.iter().map(|m| (bytemuck::cast_slice(&m.vertices[..]), &m.indices[..])).collect(),
-        );
+        let geo = SceneBufs::new(&device, scene);
         Ok(Self {
             window,
             timings: [0.0; 3],
@@ -730,23 +763,63 @@ impl Renderer {
             atlas_bg,
             atlas_layout,
             sampler,
-            rect_buf,
-            pat_fills,
-            pat_lines,
-            sprite_buf,
+            rect_buf: geo.rect_buf,
+            pat_fills: geo.pat_fills,
+            pat_lines: geo.pat_lines,
+            sprite_buf: geo.sprite_buf,
             sprite_bg,
             sprite_layout,
             sprite_sampler,
-            sprite_dir,
-            fills,
-            lines,
-            sym_buf,
+            sprite_src,
+            fills: geo.fills,
+            lines: geo.lines,
+            sym_buf: geo.sym_buf,
             glyph_buf,
             glyph_count: 0,
             visible_glyphs: Vec::with_capacity(labels.glyphs.len()),
             labels,
             dpr,
         })
+    }
+
+    /// Uploads a block's fills and lines.
+    pub fn upload_block(&mut self, g: &BlockGeo) -> GpuBlock {
+        let d = &self.device;
+        GpuBlock {
+            fills: upload_chunked(d, "fill", &mut self.fills, &g.fills),
+            pat_fills: upload_chunked(d, "pattern fills", &mut self.pat_fills, &g.pat_fills),
+            pat_lines: upload_chunked(d, "pattern lines", &mut self.pat_lines, &g.pat_lines),
+            lines: upload_chunked(d, "line", &mut self.lines, &g.lines),
+            bytes: g.bytes(),
+        }
+    }
+
+    /// Frees a block's buffers.
+    pub fn free_block(&mut self, b: &GpuBlock) {
+        free_ranges(&mut self.fills, &b.fills);
+        free_ranges(&mut self.pat_fills, &b.pat_fills);
+        free_ranges(&mut self.pat_lines, &b.pat_lines);
+        free_ranges(&mut self.lines, &b.lines);
+    }
+
+    /// Replace the chart data (another dataset), keeping the device,
+    /// pipelines and sprite sheets.
+    pub fn set_scene(&mut self, scene: &Scene) -> anyhow::Result<()> {
+        let geo = SceneBufs::new(&self.device, scene);
+        let (bg, labels, buf) = build_text(&self.device, &self.queue, &self.atlas_layout, &self.sampler, &scene.labels, self.dpr)?;
+        self.fills = geo.fills;
+        self.lines = geo.lines;
+        self.sym_buf = geo.sym_buf;
+        self.rect_buf = geo.rect_buf;
+        self.sprite_buf = geo.sprite_buf;
+        self.pat_fills = geo.pat_fills;
+        self.pat_lines = geo.pat_lines;
+        self.atlas_bg = bg;
+        self.labels = labels;
+        self.glyph_buf = buf;
+        self.glyph_count = 0;
+        self.visible_glyphs.clear();
+        Ok(())
     }
 
     /// Re-rasterise text for a new device pixel ratio (window moved to
@@ -766,9 +839,19 @@ impl Renderer {
             &self.queue,
             &self.sprite_layout,
             &self.sprite_sampler,
-            self.sprite_dir.as_deref(),
+            &self.sprite_src,
             dpr,
         )?;
+        Ok(())
+    }
+
+    /// Use other sprite sheets (another portrayal). Same source: no-op.
+    pub fn set_sprites(&mut self, src: &SpriteSource) -> anyhow::Result<()> {
+        if self.sprite_src.same(src) {
+            return Ok(());
+        }
+        self.sprite_bg = build_sprites(&self.device, &self.queue, &self.sprite_layout, &self.sprite_sampler, src, self.dpr)?;
+        self.sprite_src = src.clone();
         Ok(())
     }
 
@@ -906,11 +989,11 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
 
-            let draw_ranges = |pass: &mut wgpu::RenderPass, chunks: &[(wgpu::Buffer, wgpu::Buffer, u32)], ranges: &[DrawRange]| {
+            let draw_ranges = |pass: &mut wgpu::RenderPass, chunks: &[Option<(wgpu::Buffer, wgpu::Buffer, u32)>], ranges: &[DrawRange]| {
                 let mut bound = u32::MAX;
                 for r in ranges {
                     if r.chunk != bound {
-                        let (vb, ib, _) = &chunks[r.chunk as usize];
+                        let Some(Some((vb, ib, _))) = chunks.get(r.chunk as usize) else { continue };
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                         bound = r.chunk;
@@ -1093,14 +1176,38 @@ fn build_text(
     Ok((bg, labels, buf))
 }
 
+/// Where the sprite sheets come from.
+#[derive(Clone)]
+pub enum SpriteSource {
+    None,
+    /// A Mapbox GL sprite folder (`light/` and `night/`).
+    Dir(std::path::PathBuf),
+    /// Sheets rasterised from the S-101 catalogue's symbols.
+    #[cfg(feature = "s101")]
+    S101(std::sync::Arc<crate::s101::S101>),
+}
+
+impl SpriteSource {
+    /// Same sheets (same folder, or any S-101: there is one catalogue).
+    pub fn same(&self, o: &SpriteSource) -> bool {
+        match (self, o) {
+            (SpriteSource::None, SpriteSource::None) => true,
+            (SpriteSource::Dir(a), SpriteSource::Dir(b)) => a == b,
+            #[cfg(feature = "s101")]
+            (SpriteSource::S101(a), SpriteSource::S101(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// Upload the day and night sprite sheets for `dpr` (1x or 2x art). Without
-/// a sprite directory, binds empty textures.
+/// a sprite source, binds empty textures.
 fn build_sprites(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
-    dir: Option<&std::path::Path>,
+    src: &SpriteSource,
     dpr: f32,
 ) -> anyhow::Result<wgpu::BindGroup> {
     let upload = |img: sprites::SheetImage| {
@@ -1123,9 +1230,11 @@ fn build_sprites(
             .create_view(&Default::default())
     };
     let empty = || sprites::SheetImage { width: 1, height: 1, rgba: vec![0; 4] };
-    let (day, night) = match dir {
-        Some(d) => (sprites::load_sheet(d, "light", dpr)?, sprites::load_sheet(d, "night", dpr)?),
-        None => (empty(), empty()),
+    let (day, night) = match src {
+        SpriteSource::Dir(d) => (sprites::load_sheet(d, "light", dpr)?, sprites::load_sheet(d, "night", dpr)?),
+        #[cfg(feature = "s101")]
+        SpriteSource::S101(s) => (s.sheets.sheet("light", dpr), s.sheets.sheet("night", dpr)),
+        SpriteSource::None => (empty(), empty()),
     };
     let (day, night) = (upload(day), upload(night));
     Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
