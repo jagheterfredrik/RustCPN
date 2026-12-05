@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>RustCPN</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2D4862"/>
+      <stop offset="1" stop-color="#0E2942"/>
+    </linearGradient>
+  </defs>
+  <!-- Full-bleed background (iOS applies its own corner mask) -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <!-- Compass ring -->
+  <circle cx="512" cy="512" r="340" fill="none" stroke="#FFD400" stroke-width="52"/>
+  <!-- Tilted needle: rust-orange north, light south; round joins soften the tips -->
+  <g transform="rotate(35 512 512)" stroke-linejoin="round" stroke-width="22">
+    <path d="M512 226 L604 512 L420 512 Z" fill="#F0743A" stroke="#F0743A"/>
+    <path d="M512 798 L604 512 L420 512 Z" fill="#E8EEF4" stroke="#E8EEF4"/>
+  </g>
+  <!-- Pivot -->
+  <circle cx="512" cy="512" r="32" fill="#0E2942"/>
+</svg>

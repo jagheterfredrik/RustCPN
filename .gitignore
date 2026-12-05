@@ -1,2 +1,7 @@
 /target
 .DS_Store
+.claude/
+/ios/Bundle/
+/ios/build/
+xcuserdata/
+*.xcworkspace/
