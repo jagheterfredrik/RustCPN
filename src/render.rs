@@ -56,6 +56,11 @@ struct Cache {
     stencil_view: wgpu::TextureView,
     view: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
+    /// The title bar's frosting: the boxed quarter-size copy of the top of
+    /// the chart, and the bind group that fills it.
+    glass_view: wgpu::TextureView,
+    glass_size: [u32; 2],
+    down_bg: wgpu::BindGroup,
 }
 
 impl Cache {
@@ -73,6 +78,8 @@ impl Cache {
         msaa: u32,
         layout: &wgpu::BindGroupLayout,
         blit_buf: &wgpu::Buffer,
+        down_layout: &wgpu::BindGroupLayout,
+        glass_sampler: &wgpu::Sampler,
     ) -> Self {
         let (width, height) = (w + 2 * OVERSCAN, h + 2 * OVERSCAN);
         let view = device
@@ -87,9 +94,32 @@ impl Cache {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        let glass_size = [w.div_ceil(4).max(1), GLASS_ROWS];
+        let glass_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("title bar glass"),
+                size: wgpu::Extent3d { width: glass_size[0], height: glass_size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit"),
             layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: blit_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&glass_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(glass_sampler) },
+            ],
+        });
+        let down_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass down"),
+            layout: down_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: blit_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
@@ -103,15 +133,29 @@ impl Cache {
             stencil_view: stencil_target(device, width, height, msaa),
             view,
             blit_bg,
+            glass_view,
+            glass_size,
+            down_bg,
         }
     }
 }
 
+/// Rows of the title bar's frosting texture (a quarter of the resolution):
+/// enough for the bar and the blur's reach below it.
+const GLASS_ROWS: u32 = 56;
+
 /// Copies the window-sized part of the cache at an integer texel offset.
+/// `glass` is the see-through title bar's frosting (a Mac's): its height
+/// (px) and strength (per mille). `fs_down` first boxes the top of the
+/// chart into a quarter-size texture (from 64 px above the window, out of
+/// the overscan); under the bar the blit blurs that wide, gives it more
+/// colour and lightens it a little, as Apple's Maps does.
 const BLIT_WGSL: &str = r#"
-struct Blit { offset: vec2<i32>, pad: vec2<i32> };
+struct Blit { offset: vec2<i32>, glass: vec2<i32> };
 @group(0) @binding(0) var<uniform> b: Blit;
 @group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var glass: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -120,9 +164,52 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 }
 
 @fragment
+fn fs_down(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let top = vec2<i32>(textureDimensions(src)) - 1;
+    let base = vec2<i32>(i32(p.x) * 4, i32(p.y) * 4 - 64) + b.offset;
+    var acc = vec3<f32>(0.0);
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            acc += textureLoad(src, clamp(base + vec2<i32>(i, j), vec2<i32>(0), top), 0).rgb;
+        }
+    }
+    return vec4<f32>(acc / 16.0, 1.0);
+}
+
+@fragment
 fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let q = clamp(vec2<i32>(p.xy) + b.offset, vec2<i32>(0), vec2<i32>(textureDimensions(src)) - 1);
-    return vec4<f32>(textureLoad(src, q, 0).rgb, 1.0);
+    let top = vec2<i32>(textureDimensions(src)) - 1;
+    let q = clamp(vec2<i32>(p.xy) + b.offset, vec2<i32>(0), top);
+    var c = textureLoad(src, q, 0).rgb;
+    let h = f32(b.glass.x);
+    let k = f32(b.glass.y) / 1000.0;
+    if (k > 0.0 && p.y < h) {
+        let dims = vec2<f32>(textureDimensions(glass));
+        let c0 = vec2<f32>(p.x / 4.0, (p.y + 64.0) / 4.0);
+        // Gaussian of about 40 px, on the boxed quarter-size copy.
+        // Taps two texels apart, so the linear filter leaves no gaps.
+        let r = 10.0;
+        var acc = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var j = -6; j <= 6; j++) {
+            for (var i = -6; i <= 6; i++) {
+                let d = vec2<f32>(f32(i), f32(j)) * 2.0;
+                let w = exp(-2.0 * dot(d, d) / (r * r));
+                acc += textureSampleLevel(glass, smp, (c0 + d) / dims, 0.0).rgb * w;
+                wsum += w;
+            }
+        }
+        var g = acc / wsum;
+        let l = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
+        g = clamp(mix(vec3<f32>(l), g, 1.6), vec3<f32>(0.0), vec3<f32>(1.0));
+        g = 1.0 - (1.0 - g) * 0.94;
+        // A faint hairline along its lower edge.
+        if (p.y > h - 1.0) {
+            g = g * 0.93;
+        }
+        c = mix(c, g, k);
+    }
+    return vec4<f32>(c, 1.0);
 }
 "#;
 
@@ -159,6 +246,11 @@ pub struct Renderer {
     blit_pipe: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
     blit_buf: wgpu::Buffer,
+    /// The title bar's frosting: height (px) and strength (0 to 1).
+    pub glass: (u32, f32),
+    down_layout: wgpu::BindGroupLayout,
+    down_pipe: wgpu::RenderPipeline,
+    glass_sampler: wgpu::Sampler,
     pipes: Pipelines,
     globals_layout: wgpu::BindGroupLayout,
     /// MSAA samples per pixel, and the counts this GPU allows.
@@ -603,9 +695,47 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let blit_entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let down_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glass down"),
+            entries: &[
+                blit_entry(
+                    0,
+                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ),
+                blit_entry(
+                    1,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+            ],
+        });
+        let glass_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("title bar glass"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit"),
             entries: &[
+                blit_entry(
+                    2,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                blit_entry(3, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -628,7 +758,7 @@ impl Renderer {
                 },
             ],
         });
-        let cache = Cache::new(&device, format, config.width, config.height, msaa, &blit_layout, &blit_buf);
+        let cache = Cache::new(&device, format, config.width, config.height, msaa, &blit_layout, &blit_buf, &down_layout, &glass_sampler);
         let blit_shader = device
             .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
         let blit_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -647,6 +777,26 @@ impl Renderer {
             fragment: Some(wgpu::FragmentState {
                 module: &blit_shader,
                 entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let down_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glass down"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&down_layout],
+                push_constant_ranges: &[],
+            })),
+            vertex: wgpu::VertexState { module: &blit_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: Some("fs_down"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
@@ -763,6 +913,10 @@ impl Renderer {
             blit_pipe,
             blit_layout,
             blit_buf,
+            glass: (0, 0.0),
+            down_layout,
+            down_pipe,
+            glass_sampler,
             pipes,
             globals_layout,
             msaa,
@@ -871,7 +1025,17 @@ impl Renderer {
         if let Some(s) = &self.surface {
             s.configure(&self.device, &self.config);
         }
-        self.cache = Cache::new(&self.device, self.config.format, w, h, self.msaa, &self.blit_layout, &self.blit_buf);
+        self.cache = Cache::new(
+            &self.device,
+            self.config.format,
+            w,
+            h,
+            self.msaa,
+            &self.blit_layout,
+            &self.blit_buf,
+            &self.down_layout,
+            &self.glass_sampler,
+        );
     }
 
     /// Switch MSAA (rebuilds the pipelines and the cache). Returns the count
@@ -882,7 +1046,17 @@ impl Renderer {
             self.msaa = n;
             self.pipes = Pipelines::new(&self.device, self.config.format, n, &self.globals_layout, &self.sprite_layout, &self.atlas_layout);
             self.cache =
-                Cache::new(&self.device, self.config.format, self.config.width, self.config.height, n, &self.blit_layout, &self.blit_buf);
+                Cache::new(
+                    &self.device,
+                    self.config.format,
+                    self.config.width,
+                    self.config.height,
+                    n,
+                    &self.blit_layout,
+                    &self.blit_buf,
+                    &self.down_layout,
+                    &self.glass_sampler,
+                );
         }
         n
     }
@@ -965,8 +1139,26 @@ impl Renderer {
             self.encode_chart(&mut enc, c.globals, c.clear, c.plan);
         }
         let m = OVERSCAN as i32;
-        let o = [offset[0] + m, offset[1] + m, 0, 0];
+        let o = [offset[0] + m, offset[1] + m, self.glass.0 as i32, (self.glass.1.clamp(0.0, 1.0) * 1000.0) as i32];
         self.queue.write_buffer(&self.blit_buf, 0, bytemuck::cast_slice(&o));
+        // The title bar's frosting: box the top of the chart first.
+        if self.glass.1 > 0.0 && self.glass.0 > 0 {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("glass down"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.cache.glass_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.down_pipe);
+            pass.set_bind_group(0, &self.cache.down_bg, &[]);
+            pass.set_viewport(0.0, 0.0, self.cache.glass_size[0] as f32, self.cache.glass_size[1] as f32, 0.0, 1.0);
+            pass.draw(0..3, 0..1);
+        }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),

@@ -237,6 +237,11 @@ pub struct Mobile {
     /// Off iOS: previewing a phone or tablet (`--mobile`), with its screen
     /// insets; else a desktop window, which has none.
     pub preview: bool,
+    /// A desktop window's see-through title bar (a Mac's): the UI keeps
+    /// below it, the chart runs up under it.
+    pub title_bar: f32,
+    /// The title bar's frosting (0 to 1), fading in with the pointer in it.
+    glass: f32,
     /// The pin shown last frame, to bring the column back for a new one.
     last_pin: Option<[f64; 2]>,
     /// Where the pin opened from the search list is: that pin has a back
@@ -531,6 +536,8 @@ impl Mobile {
             wide: false,
             col_moving: false,
             preview: false,
+            title_bar: 0.0,
+            glass: 0.0,
             last_pin: None,
             list_pin: None,
             going_back: false,
@@ -582,7 +589,7 @@ impl Mobile {
 
     /// The dashboard or a sheet is settling after a swipe (wants frames).
     pub fn animating(&self) -> bool {
-        self.drawer.settle.is_some() || self.sheet.settle.is_some() || self.col_moving || self.fly.is_some() || self.fly_target.is_some()
+        self.drawer.settle.is_some() || self.sheet.settle.is_some() || self.col_moving || (self.glass > 0.0 && self.glass < 1.0) || self.fly.is_some() || self.fly_target.is_some()
     }
 
     /// A GPS warning is up: its "… ago" wants redrawing each second.
@@ -672,11 +679,19 @@ impl Mobile {
         let ins = match (cfg!(target_os = "ios"), self.preview, self.wide) {
             (true, _, _) | (false, true, false) => ins,
             (false, true, true) => Insets { top: 24.0, bottom: 20.0, left: 0.0, right: 0.0 },
-            (false, false, _) => Insets::default(),
+            (false, false, _) => Insets { top: self.title_bar, ..Insets::default() },
         };
         let left = if self.wide { column_w(vp, ins) } else { ins.left };
         let fr = Frame { vp, ins, now, fix, age, lost, speed, rot: v.rotation(), left };
         self.step_fly(ctx, v, fr);
+        // With the pointer in the see-through title bar the chart under it
+        // is frosted (drawn by the renderer).
+        if debug().title_glass {
+            (self.title_bar, self.glass) = (28.0, 1.0);
+        } else if self.title_bar > 0.0 {
+            let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y < self.title_bar);
+            self.glass = ctx.animate_bool_with_time(Id::new("mtitleglass"), over, 0.2);
+        }
         if self.wide {
             self.debug_fixtures(v, tools, fix);
             self.update_pin_info(ctx, v, vp, left - ins.left - 36.0);
@@ -1533,6 +1548,16 @@ impl Mobile {
         } else {
             ctx.request_repaint();
         }
+    }
+
+    /// The title bar's frosting now (0 to 1).
+    pub fn glass(&self) -> f32 {
+        self.glass
+    }
+
+    /// Whether the pointer at `y` (points) is in the see-through title bar.
+    pub fn in_title_bar(&self, y: f64) -> bool {
+        y < self.title_bar as f64
     }
 
     /// The pin was opened from the search list.

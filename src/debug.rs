@@ -17,6 +17,9 @@ pub struct DebugVars {
     pub free: bool,
     /// `RUSTCPN_DEBUG_COLUMN_HIDDEN=1`: the wide layout's column starts slid away.
     pub column_hidden: bool,
+    /// `RUSTCPN_DEBUG_TITLE_GLASS=1`: the Mac title bar's frosting shown
+    /// (screenshots).
+    pub title_glass: bool,
     /// RUSTCPN_DEBUG_PIN_FROM_LIST=1: the debug pin as if opened from the
     /// search list (its page with a back button).
     pub pin_from_list: bool,
@@ -76,6 +79,7 @@ impl DebugVars {
             locked: set("RUSTCPN_DEBUG_LOCKED"),
             free: set("RUSTCPN_DEBUG_FREE"),
             column_hidden: set("RUSTCPN_DEBUG_COLUMN_HIDDEN"),
+            title_glass: set("RUSTCPN_DEBUG_TITLE_GLASS"),
             pin_from_list: set("RUSTCPN_DEBUG_PIN_FROM_LIST"),
             saved: set("RUSTCPN_DEBUG_SAVED"),
             query: text("RUSTCPN_DEBUG_QUERY"),

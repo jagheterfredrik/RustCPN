@@ -79,7 +79,9 @@ Phone, tablet and desktop share one layout (`src/mobile.rs`). On a wide screen (
 window) the panel and sheets dock in a column at the left that a tab on its edge (or a swipe) slides
 in and out. It starts hidden; the search button opens or hides it, a dropped pin opens it, and closing
 that pin hides it again unless the pin was found with search (then the list comes back). On a desktop a click is a tap, a right click a long press and `Esc` hides the column; there is no
-locate button, and the compass shows only while the chart is turned. `--mobile` previews a phone or
+locate button, and the compass shows only while the chart is turned. On a Mac the chart runs up
+under a see-through title bar with the window buttons floating over it; the strip they sit in
+drags the window. `--mobile` previews a phone or
 tablet with its screen insets.
 
 The phone layout: map buttons down the right edge (day/night,
@@ -334,7 +336,7 @@ my-chart/
 └── symbols/sprites/{light,night}/sprite[@2x].{json,png}
 ```
 
-Controls: drag to pan, scroll or pinch to zoom (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, click to tap, right-click to drop a pin,
+Controls: drag to pan; on a trackpad scroll with two fingers to pan (it glides on after you lift them), pinch to zoom and twist to turn; a mouse wheel, or a scroll with Cmd or Ctrl held, zooms (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, click to tap, right-click to drop a pin,
 `N` day/night, `C` next chart, `R` reset, `+`/`-`, arrow keys, `Esc` hides the side column.
 The window title shows the cursor position, zoom and CPU time per frame (with the UI's share);
 waiting for the display (vsync) is not counted. `--bench N` opens the window, pans for N frames

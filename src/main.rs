@@ -613,6 +613,10 @@ struct App {
     /// Where the left button went down on the chart: let go there, it is a
     /// tap for the shared layout.
     click_at: Option<[f64; 2]>,
+    /// Cmd or Ctrl is held: a trackpad scroll zooms instead of panning.
+    zoom_key: bool,
+    /// The pointer was in the see-through title bar (its glass shows).
+    in_title: bool,
     /// Fingers on the chart (touch screens): id and last logical position.
     /// One finger pans, two pinch-zoom; a third is ignored.
     touches: Vec<(u64, [f64; 2])>,
@@ -633,6 +637,10 @@ struct App {
     zoom_anchor_at: [f64; 2],
     /// A tap-drag zoom carrying on: speed (levels/s) and when last moved.
     zoom_fling: Option<(f64, Instant)>,
+    /// A trackpad twist's recent total turn (°), and the turn still gliding
+    /// after it: speed (°/s), last step and the point it turns about.
+    twist_samples: std::collections::VecDeque<(Instant, f64)>,
+    twist_fling: Option<(f64, Instant, [f64; 2])>,
     /// The last touch or click, to keep egui's follow-up frames coming
     /// for a moment after it.
     input_at: Option<Instant>,
@@ -1146,6 +1154,48 @@ impl App {
         }
     }
 
+    /// The trackpad twist ended: keep turning at the speed it was turning,
+    /// unless it had come to rest; else settle now.
+    fn start_twist_fling(&mut self) {
+        let samples = std::mem::take(&mut self.twist_samples);
+        let v = match (samples.front(), samples.back()) {
+            (Some(a), Some(b)) if (b.0 - a.0).as_secs_f64() >= 0.01 && b.0.elapsed() < Duration::from_millis(60) => {
+                (b.1 - a.1) / (b.0 - a.0).as_secs_f64()
+            }
+            _ => 0.0,
+        };
+        if v.abs() > 20.0 {
+            self.twist_fling = Some((v, Instant::now(), self.cursor));
+        } else {
+            self.end_twist();
+        }
+    }
+
+    /// Turns a gliding twist on, slowing like the zoom glide; settles
+    /// (onto north if near it) when it stops.
+    fn twist_glide(&mut self) {
+        let Some((v, last, at)) = self.twist_fling else { return };
+        if self.locked() {
+            self.twist_fling = None;
+            self.end_twist();
+            return;
+        }
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f64().min(0.1);
+        let decay = ZOOM_DECELERATION.powf(dt * 1000.0);
+        let k = if decay < 1.0 { (decay - 1.0) / (1000.0 * ZOOM_DECELERATION.ln()) } else { dt };
+        let vp = self.logical_viewport();
+        self.twist(v * k, at, vp);
+        let v = v * decay;
+        if v.abs() < 5.0 {
+            self.twist_fling = None;
+            self.end_twist();
+        } else {
+            self.twist_fling = Some((v, now, at));
+        }
+        self.redraw();
+    }
+
     /// Carries a tap-drag zoom on, slowing like the pan glide, until it
     /// stops or reaches the zoom limits.
     fn zoom_glide(&mut self) {
@@ -1282,7 +1332,9 @@ impl App {
         let key = CacheKey { center: self.cam.center, scale: self.cam.scale * self.dpr(), rot: self.cam.rot, night: self.night };
         self.prep_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let mut ov_ms = 0.0;
+        let dpr = self.dpr();
         let r = self.renderer.as_mut().expect(NO_RENDERER);
+        r.glass = self.mobile.as_ref().map_or((0, 0.0), |m| ((m.title_bar as f64 * dpr).round() as u32, m.glass()));
         let size = r.size();
         let size = [size[0] as u32, size[1] as u32];
         let mut gui = self.gui.as_mut();
@@ -1483,6 +1535,11 @@ impl App {
     }
 }
 
+/// Height of a Mac window's title bar (points): the strip the window
+/// buttons sit in, kept clear by the UI and dragging the window.
+#[cfg(target_os = "macos")]
+const MAC_TITLE_BAR: f32 = 28.0;
+
 impl ApplicationHandler<()> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.renderer.is_some() {
@@ -1492,6 +1549,16 @@ impl ApplicationHandler<()> for App {
         // On iOS the window fills the screen; a size would be taken literally.
         if !cfg!(target_os = "ios") {
             attrs = attrs.with_inner_size(LogicalSize::new(self.args.size.0, self.args.size.1));
+        }
+        // On a Mac the chart runs up under a see-through title bar, the
+        // window buttons floating over it (as Apple's own Maps does).
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs.with_titlebar_transparent(true).with_fullsize_content_view(true).with_title_hidden(true);
+            if let Some(m) = self.mobile.as_mut().filter(|_| !self.args.mobile) {
+                m.title_bar = MAC_TITLE_BAR;
+            }
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         // On iOS the inner size is the safe area; the surface covers the
@@ -1569,7 +1636,7 @@ impl ApplicationHandler<()> for App {
             self.next_repaint = Some(now + Duration::from_millis(50));
         }
         // The chart turning (course up, leg up) or zooming wants frames too.
-        let settling = settling || self.rotator.turning() || self.zoom_anim.is_some() || self.zoom_fling.is_some();
+        let settling = settling || self.rotator.turning() || self.zoom_anim.is_some() || self.zoom_fling.is_some() || self.twist_fling.is_some();
         if self.fling.is_some() || settling {
             self.redraw();
         }
@@ -1658,9 +1725,19 @@ impl ApplicationHandler<()> for App {
                 self.chart_dirty = true;
                 changed = true;
             }
+            WindowEvent::CursorLeft { .. } if self.in_title => {
+                self.in_title = false;
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let dpr = self.dpr();
                 let p = [position.x / dpr, position.y / dpr];
+                // Into or out of the title bar: its glass fades in or out.
+                let in_title = self.mobile.as_ref().is_some_and(|m| m.in_title_bar(p[1]));
+                if in_title != self.in_title {
+                    self.in_title = in_title;
+                    self.redraw();
+                }
                 if let Some(d) = self.drag.filter(|_| !self.locked()) {
                     if let Some(m) = self.mobile.as_mut() {
                         m.unfollow();
@@ -1670,6 +1747,15 @@ impl ApplicationHandler<()> for App {
                     changed = true;
                 }
                 self.cursor = p;
+            }
+            // The strip under the window buttons (see-through title bar on
+            // a Mac) moves the window, as a title bar does.
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. }
+                if !taken && self.touches.is_empty() && self.cursor[1] < self.mobile.as_ref().map_or(0.0, |m| m.title_bar as f64) =>
+            {
+                if let Some(w) = self.renderer.as_ref().and_then(|r| r.window.as_ref()) {
+                    let _ = w.drag_window();
+                }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 // Windows may also send mouse events for the first finger;
@@ -1719,6 +1805,9 @@ impl ApplicationHandler<()> for App {
                         // A touch catches the gliding chart.
                         self.fling = None;
                         self.zoom_fling = None;
+                        if self.twist_fling.take().is_some() {
+                            self.end_twist();
+                        }
                         self.zoom_samples.clear();
                         self.pan_samples.clear();
                         if self.touches.is_empty() {
@@ -1785,6 +1874,18 @@ impl ApplicationHandler<()> for App {
             }
             _ if taken => {}
             WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } | WindowEvent::RotationGesture { .. } if self.locked() => {}
+            WindowEvent::ModifiersChanged(m) => self.zoom_key = m.state().super_key() || m.state().control_key(),
+            // A trackpad's two-finger scroll (or a Magic Mouse's) pans, with
+            // the system's own momentum after the fingers lift; a wheel's
+            // clicks, or a scroll with Cmd or Ctrl held, zoom.
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }), .. } if !self.zoom_key => {
+                if let Some(m) = self.mobile.as_mut() {
+                    m.unfollow();
+                }
+                let dpr = self.dpr();
+                self.cam.pan([x / dpr, y / dpr]);
+                changed = true;
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let f = match delta {
                     MouseScrollDelta::LineDelta(_, y) => 1.25f64.powf(y as f64),
@@ -1793,19 +1894,46 @@ impl ApplicationHandler<()> for App {
                 self.cam.zoom_at(f, self.cursor, vp);
                 changed = true;
             }
-            WindowEvent::PinchGesture { delta, .. } => {
+            // A trackpad pinch zooms about the pointer, and glides on after
+            // the fingers lift as a tap-drag zoom does.
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                if phase == TouchPhase::Started {
+                    (self.zoom_fling, self.zoom_anim, self.fling) = (None, None, None);
+                    self.zoom_samples.clear();
+                }
                 self.cam.zoom_at(1.0 + delta, self.cursor, vp);
+                let now = Instant::now();
+                self.zoom_anchor_at = self.cursor;
+                self.zoom_samples.push_back((now, self.cam.zoom()));
+                while self.zoom_samples.front().is_some_and(|s| now - s.0 > Duration::from_millis(100)) {
+                    self.zoom_samples.pop_front();
+                }
+                if phase == TouchPhase::Ended {
+                    self.start_zoom_fling();
+                }
                 changed = true;
             }
             // Trackpad rotation (macOS; positive is anticlockwise, which
             // raises the bearing at the top).
+            // It glides on after the fingers lift, then settles (onto north
+            // if let go near it).
             WindowEvent::RotationGesture { delta, phase, .. } => {
                 if phase == TouchPhase::Started {
                     self.twist = orient::Twist::default();
+                    self.twist_fling = None;
+                    self.twist_samples.clear();
                 }
                 self.twist(delta as f64, self.cursor, vp);
-                if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                    self.end_twist();
+                let now = Instant::now();
+                let total = self.twist_samples.back().map_or(0.0, |s| s.1) + delta as f64;
+                self.twist_samples.push_back((now, total));
+                while self.twist_samples.front().is_some_and(|s| now - s.0 > Duration::from_millis(100)) {
+                    self.twist_samples.pop_front();
+                }
+                match phase {
+                    TouchPhase::Ended if self.twist.on => self.start_twist_fling(),
+                    TouchPhase::Ended | TouchPhase::Cancelled => self.end_twist(),
+                    _ => {}
                 }
                 changed = true;
             }
@@ -1839,6 +1967,7 @@ impl ApplicationHandler<()> for App {
             WindowEvent::RedrawRequested => {
                 self.glide();
                 self.zoom_glide();
+                self.twist_glide();
                 // The + / − buttons: the same eased zoom as a double tap.
                 let levels = std::mem::take(&mut self.tools.zoom_now);
                 if levels != 0.0 {
@@ -2223,6 +2352,8 @@ fn run() -> anyhow::Result<()> {
         cursor: [0.0, 0.0],
         drag: None,
         click_at: None,
+        zoom_key: false,
+        in_title: false,
         touches: Vec::new(),
         pan_samples: Default::default(),
         fling: None,
@@ -2231,6 +2362,8 @@ fn run() -> anyhow::Result<()> {
         zoom_samples: Default::default(),
         zoom_anchor_at: [0.0; 2],
         zoom_fling: None,
+        twist_samples: Default::default(),
+        twist_fling: None,
         input_at: None,
         chart_dirty: true,
         cache: None,
