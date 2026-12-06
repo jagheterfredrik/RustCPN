@@ -734,7 +734,7 @@ impl Mobile {
         // With the pointer in the see-through title bar the chart under it
         // is frosted (drawn by the renderer).
         if debug().title_glass {
-            (self.title_bar, self.glass) = (28.0, 1.0);
+            (self.title_bar, self.glass) = (32.0, 1.0);
         } else if self.title_bar > 0.0 {
             let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y < self.title_bar);
             self.glass = ctx.animate_bool_with_time(Id::new("mtitleglass"), over, 0.2);

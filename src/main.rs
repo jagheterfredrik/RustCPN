@@ -617,6 +617,9 @@ struct App {
     zoom_key: bool,
     /// The pointer was in the see-through title bar (its glass shows).
     in_title: bool,
+    /// Where a press in the title bar went down (points): the window moves
+    /// once the pointer does, so a plain click starts no move.
+    title_press: Option<[f64; 2]>,
     /// Fingers on the chart (touch screens): id and last logical position.
     /// One finger pans, two pinch-zoom; a third is ignored.
     touches: Vec<(u64, [f64; 2])>,
@@ -1536,9 +1539,56 @@ impl App {
 }
 
 /// Height of a Mac window's title bar (points): the strip the window
-/// buttons sit in, kept clear by the UI and dragging the window.
+/// buttons sit in, kept clear by the UI and dragging the window. A little
+/// taller than the system's own 28; `mac_buttons` centres the buttons in it.
 #[cfg(target_os = "macos")]
-const MAC_TITLE_BAR: f32 = 28.0;
+const MAC_TITLE_BAR: f32 = 32.0;
+
+/// Centres a Mac window's close, minimise and zoom buttons in the
+/// `MAC_TITLE_BAR` strip. AppKit puts them back when it lays the title bar
+/// out again, so this runs after every resize too.
+#[cfg(target_os = "macos")]
+fn mac_buttons(window: &Window) {
+    use objc2::encode::{Encode, Encoding};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::msg_send;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect { x: f64, y: f64, w: f64, h: f64 }
+    unsafe impl Encode for Rect {
+        const ENCODING: Encoding = Encoding::Struct(
+            "CGRect",
+            &[Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]), Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])],
+        );
+    }
+    let Ok(h) = window.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
+    unsafe {
+        let view = h.ns_view.as_ptr() as *mut AnyObject;
+        let win: *mut AnyObject = msg_send![view, window];
+        if win.is_null() {
+            return;
+        }
+        // NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton.
+        for kind in 0usize..3 {
+            let b: *mut AnyObject = msg_send![win, standardWindowButton: kind];
+            if b.is_null() {
+                continue;
+            }
+            let sup: *mut AnyObject = msg_send![b, superview];
+            if sup.is_null() {
+                continue;
+            }
+            let sf: Rect = msg_send![sup, frame];
+            let flipped: Bool = msg_send![sup, isFlipped];
+            let mut f: Rect = msg_send![b, frame];
+            let top = (MAC_TITLE_BAR as f64 - f.h) / 2.0;
+            f.y = if flipped.as_bool() { top } else { sf.h - top - f.h };
+            let _: () = msg_send![b, setFrame: f];
+        }
+    }
+}
 
 impl ApplicationHandler<()> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -1561,6 +1611,10 @@ impl ApplicationHandler<()> for App {
             }
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
+        #[cfg(target_os = "macos")]
+        if !self.args.mobile {
+            mac_buttons(&window);
+        }
         // On iOS the inner size is the safe area; the surface covers the
         // whole screen and the UI keeps clear of the notch itself.
         let size = if cfg!(target_os = "ios") { window.outer_size() } else { window.inner_size() };
@@ -1712,6 +1766,10 @@ impl ApplicationHandler<()> for App {
             WindowEvent::Resized(s) => {
                 if let Some(r) = self.renderer.as_mut() {
                     r.resize(s.width, s.height);
+                    #[cfg(target_os = "macos")]
+                    if let Some(w) = r.window.as_ref().filter(|_| !self.args.mobile) {
+                        mac_buttons(w);
+                    }
                 }
                 self.chart_dirty = true;
                 changed = true;
@@ -1734,6 +1792,14 @@ impl ApplicationHandler<()> for App {
                 let p = [position.x / dpr, position.y / dpr];
                 // Into or out of the title bar: its glass fades in or out.
                 let in_title = self.mobile.as_ref().is_some_and(|m| m.in_title_bar(p[1]));
+                if let Some(d) = self.title_press
+                    && (p[0] - d[0]).hypot(p[1] - d[1]) > 3.0
+                {
+                    self.title_press = None;
+                    if let Some(w) = self.renderer.as_ref().and_then(|r| r.window.as_ref()) {
+                        let _ = w.drag_window();
+                    }
+                }
                 if in_title != self.in_title {
                     self.in_title = in_title;
                     self.redraw();
@@ -1754,13 +1820,14 @@ impl ApplicationHandler<()> for App {
                 self.cursor = p;
             }
             // The strip under the window buttons (see-through title bar on
-            // a Mac) moves the window, as a title bar does.
+            // a Mac) moves the window, as a title bar does, once dragged.
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. }
                 if !taken && self.touches.is_empty() && self.cursor[1] < self.mobile.as_ref().map_or(0.0, |m| m.title_bar as f64) =>
             {
-                if let Some(w) = self.renderer.as_ref().and_then(|r| r.window.as_ref()) {
-                    let _ = w.drag_window();
-                }
+                self.title_press = Some(self.cursor);
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.title_press.is_some() => {
+                self.title_press = None;
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 // Windows may also send mouse events for the first finger;
@@ -2370,6 +2437,7 @@ fn run() -> anyhow::Result<()> {
         click_at: None,
         zoom_key: false,
         in_title: false,
+        title_press: None,
         touches: Vec::new(),
         pan_samples: Default::default(),
         fling: None,
