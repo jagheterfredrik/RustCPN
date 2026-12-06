@@ -97,7 +97,7 @@ moves a simulated ship from that point:
 cargo run --release -- chart.mbtiles --mobile --sim-gps 18.66,59.31,7.4,249 --size 402x874 --dpr 3
 ```
 
-**Touch gestures** (as in Apple and Google Maps; `src/gesture.rs`), on the phone layout and any
+**Touch gestures** (as in common map apps; `src/gesture.rs`), on the phone layout and any
 touch screen; mouse and trackpad are unchanged:
 
 - One finger drags (and glides when flicked), two pinch to zoom and twist to turn (15°, see
@@ -336,7 +336,7 @@ my-chart/
 └── symbols/sprites/{light,night}/sprite[@2x].{json,png}
 ```
 
-Controls: drag to pan; on a trackpad scroll with two fingers to pan (it glides on after you lift them), pinch to zoom and twist to turn; a mouse wheel, or a scroll with Cmd or Ctrl held, zooms (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, click to tap, right-click to drop a pin,
+Controls: drag to pan (let go while moving and it glides on); on a trackpad scroll with two fingers to pan (it glides on after you lift them), pinch to zoom and twist to turn; a mouse wheel, or a scroll with Cmd or Ctrl held, zooms (touch screens too: one finger pans, two pinch; double tap or tap-drag zooms in, a two-finger tap out, see *Touch gestures*), twist two fingers (trackpad or touch screen) to turn the chart, click to tap, right-click to drop a pin,
 `N` day/night, `C` next chart, `R` reset, `+`/`-`, arrow keys, `Esc` hides the side column.
 The window title shows the cursor position, zoom and CPU time per frame (with the UI's share);
 waiting for the display (vsync) is not counted. `--bench N` opens the window, pans for N frames

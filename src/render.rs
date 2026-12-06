@@ -142,14 +142,14 @@ impl Cache {
 
 /// Rows of the title bar's frosting texture (a quarter of the resolution):
 /// enough for the bar and the blur's reach below it.
-const GLASS_ROWS: u32 = 56;
+const GLASS_ROWS: u32 = 64;
 
 /// Copies the window-sized part of the cache at an integer texel offset.
 /// `glass` is the see-through title bar's frosting (a Mac's): its height
 /// (px) and strength (per mille). `fs_down` first boxes the top of the
-/// chart into a quarter-size texture (from 64 px above the window, out of
-/// the overscan); under the bar the blit blurs that wide, gives it more
-/// colour and lightens it a little, as Apple's Maps does.
+/// chart into a quarter-size texture (from 96 px above the window, out of
+/// the overscan); under the bar the blit frosts that evenly (a wide blur,
+/// a little more colour and light) with a lit lower edge.
 const BLIT_WGSL: &str = r#"
 struct Blit { offset: vec2<i32>, glass: vec2<i32> };
 @group(0) @binding(0) var<uniform> b: Blit;
@@ -166,7 +166,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_down(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let top = vec2<i32>(textureDimensions(src)) - 1;
-    let base = vec2<i32>(i32(p.x) * 4, i32(p.y) * 4 - 64) + b.offset;
+    let base = vec2<i32>(i32(p.x) * 4, i32(p.y) * 4 - 96) + b.offset;
     var acc = vec3<f32>(0.0);
     for (var j = 0; j < 4; j++) {
         for (var i = 0; i < 4; i++) {
@@ -185,27 +185,30 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let k = f32(b.glass.y) / 1000.0;
     if (k > 0.0 && p.y < h) {
         let dims = vec2<f32>(textureDimensions(glass));
-        let c0 = vec2<f32>(p.x / 4.0, (p.y + 64.0) / 4.0);
-        // Gaussian of about 40 px, on the boxed quarter-size copy.
-        // Taps two texels apart, so the linear filter leaves no gaps.
-        let r = 10.0;
+        let c0 = vec2<f32>(p.x / 4.0, (p.y + 96.0) / 4.0);
+        // Frosted evenly over the whole bar: a wide gaussian (sigma half
+        // the bar's height, 28 px on a 2x screen) leaves only the colours.
+        let sigma = h * 0.5 / 4.0;
         var acc = vec3<f32>(0.0);
         var wsum = 0.0;
-        for (var j = -6; j <= 6; j++) {
-            for (var i = -6; i <= 6; i++) {
-                let d = vec2<f32>(f32(i), f32(j)) * 2.0;
-                let w = exp(-2.0 * dot(d, d) / (r * r));
+        // Taps at most 1.75 texels apart, so the linear filter leaves no
+        // gaps (a grid would show on fine lines).
+        for (var j = -8; j <= 8; j++) {
+            for (var i = -8; i <= 8; i++) {
+                let d = vec2<f32>(f32(i), f32(j)) * min(sigma / 4.0, 1.75);
+                let w = exp(-0.5 * dot(d, d) / (sigma * sigma));
                 acc += textureSampleLevel(glass, smp, (c0 + d) / dims, 0.0).rgb * w;
                 wsum += w;
             }
         }
         var g = acc / wsum;
+        // A little more colour and light, as the glass looks on screen.
         let l = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
-        g = clamp(mix(vec3<f32>(l), g, 1.6), vec3<f32>(0.0), vec3<f32>(1.0));
-        g = 1.0 - (1.0 - g) * 0.94;
-        // A faint hairline along its lower edge.
+        g = clamp(mix(vec3<f32>(l), g, 1.35), vec3<f32>(0.0), vec3<f32>(1.0));
+        g = 1.0 - (1.0 - g) * 0.92;
+        // A crisp, lit lower edge, as glass catches the light.
         if (p.y > h - 1.0) {
-            g = g * 0.93;
+            g = mix(g, vec3<f32>(1.0), 0.45);
         }
         c = mix(c, g, k);
     }

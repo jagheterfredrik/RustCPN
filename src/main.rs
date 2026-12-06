@@ -1551,7 +1551,7 @@ impl ApplicationHandler<()> for App {
             attrs = attrs.with_inner_size(LogicalSize::new(self.args.size.0, self.args.size.1));
         }
         // On a Mac the chart runs up under a see-through title bar, the
-        // window buttons floating over it (as Apple's own Maps does).
+        // window buttons floating over it.
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::WindowAttributesExtMacOS;
@@ -1744,6 +1744,11 @@ impl ApplicationHandler<()> for App {
                     }
                     self.cam.pan([p[0] - d[0], p[1] - d[1]]);
                     self.drag = Some(p);
+                    let now = Instant::now();
+                    self.pan_samples.push_back((now, p));
+                    while self.pan_samples.front().is_some_and(|s| now - s.0 > Duration::from_millis(100)) {
+                        self.pan_samples.pop_front();
+                    }
                     changed = true;
                 }
                 self.cursor = p;
@@ -1760,9 +1765,20 @@ impl ApplicationHandler<()> for App {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 // Windows may also send mouse events for the first finger;
                 // while touching, those are left to the touch code.
+                let was_dragging = self.drag.is_some();
                 self.drag = (state == ElementState::Pressed && !taken && self.touches.is_empty() && !self.locked()).then_some(self.cursor);
                 if self.drag.is_some() {
+                    // A press catches a gliding chart, as a finger does.
+                    (self.fling, self.zoom_fling) = (None, None);
+                    self.pan_samples.clear();
+                    self.pan_samples.push_back((Instant::now(), self.cursor));
                     self.redraw();
+                } else if was_dragging && state == ElementState::Released {
+                    // Let go while moving: the chart glides on.
+                    self.start_fling();
+                    if self.fling.is_some() {
+                        self.redraw();
+                    }
                 }
                 // A click that did not pan opens a saved place or charted
                 // object, or closes a sheet, as a tap does.
