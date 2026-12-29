@@ -63,6 +63,8 @@ pub struct Settings {
     pub orient: crate::orient::Mode,
     /// The last start of a route other than the own position (name, lat, lon).
     pub last_start: Option<(String, f64, f64)>,
+    /// Crystal error of the AIS dongle last heard with (ppm).
+    pub ais_ppm: Option<i32>,
 }
 
 pub const DEFAULTS: Settings = Settings {
@@ -86,6 +88,7 @@ pub const DEFAULTS: Settings = Settings {
     styles_dir: None,
     orient: crate::orient::Mode::North,
     last_start: None,
+    ais_ppm: None,
 };
 
 /// Reads saved settings; missing or unreadable values keep their defaults.
@@ -122,6 +125,7 @@ pub(crate) fn read_settings(p: &std::path::Path) -> Option<Settings> {
         last_start: v
             .get("last_start")
             .and_then(|x| Some((x.get("name")?.as_str()?.to_string(), x.get("lat")?.as_f64()?, x.get("lon")?.as_f64()?))),
+        ais_ppm: v.get("ais_crystal_error_ppm").and_then(|x| x.as_i64()).filter(|p| p.abs() <= 110).map(|p| p as i32),
     })
 }
 
@@ -156,6 +160,7 @@ pub(crate) fn write_settings(p: &std::path::Path, s: &Settings) -> anyhow::Resul
         "styles_folder": s.styles_dir.as_ref().map(|p| p.to_string_lossy()),
         "orientation": s.orient.key(),
         "last_start": s.last_start.as_ref().map(|(name, lat, lon)| serde_json::json!({ "name": name, "lat": lat, "lon": lon })),
+        "ais_crystal_error_ppm": s.ais_ppm,
     });
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
@@ -225,6 +230,7 @@ impl Tools {
             styles_dir: self.styles_dir.clone(),
             orient: self.orient,
             last_start: self.last_start.clone(),
+            ais_ppm: self.ais.ppm,
         }
     }
 
@@ -247,6 +253,7 @@ impl Tools {
         self.styles_dir = s.styles_dir.clone();
         self.orient = s.orient;
         self.last_start = s.last_start.clone();
+        self.ais.ppm = s.ais_ppm;
     }
 
     /// Night mode from the saved settings, if any.
@@ -260,6 +267,7 @@ impl Tools {
         if ctx.is_using_pointer() {
             return;
         }
+        self.ais.remember_ppm();
         let cur = self.current_settings(night);
         if self.saved.as_ref() == Some(&cur) {
             return;
@@ -305,6 +313,7 @@ mod tests {
             charts_dir: Some("C:\\Charts".into()),
             styles_dir: Some("/x/style".into()),
             last_start: Some(("Marina".into(), 59.3, 18.1)),
+            ais_ppm: Some(-52),
             ..DEFAULTS
         };
         write_settings(&p, &s).unwrap();

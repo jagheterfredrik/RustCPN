@@ -33,6 +33,8 @@ pub struct DebugVars {
     pub dash_h: Option<f32>,
     /// `RUSTCPN_DEBUG_PIN=LON,LAT`: drops a pin there at the start.
     pub pin: Option<[f64; 2]>,
+    /// `RUSTCPN_DEBUG_SHIP=MMSI`: opens this ship from AIS.
+    pub ship: Option<u32>,
     /// `RUSTCPN_DEBUG_ROUTE_TO=LON,LAT`: routes there as *Route here* does.
     pub route_to: Option<[f64; 2]>,
     /// `RUSTCPN_DEBUG_SHEET=N`: a phone sheet opens at this level (0–2).
@@ -86,6 +88,7 @@ impl DebugVars {
             start_picker: set("RUSTCPN_DEBUG_START_PICKER"),
             dash_h: text("RUSTCPN_DEBUG_DASH_H").and_then(|s| s.parse().ok()),
             pin: text("RUSTCPN_DEBUG_PIN").and_then(|s| lonlat(&s)),
+            ship: text("RUSTCPN_DEBUG_SHIP").and_then(|s| s.parse().ok()),
             route_to: text("RUSTCPN_DEBUG_ROUTE_TO").and_then(|s| lonlat(&s)),
             sheet: text("RUSTCPN_DEBUG_SHEET").and_then(|s| s.parse().ok()),
             zone: text("RUSTCPN_DEBUG_ZONE").and_then(|s| s.parse().ok()),

@@ -294,6 +294,8 @@ pub struct Tools {
     pub(crate) rx: mpsc::Receiver<(u64, Result<(Plan, Option<Plan>), String>, f64)>,
     /// Wakes the event loop when a background route finishes.
     pub waker: Option<Waker>,
+    /// Ships heard over AIS.
+    pub(crate) ais: crate::ais::Store,
     /// Plan routes on the calling thread (headless screenshots).
     pub sync: bool,
     /// When the last plan was asked for, if it may have rasterised depth
@@ -374,6 +376,16 @@ impl View<'_> {
 }
 
 impl Tools {
+    /// Starts listening for ships; each one heard redraws the chart.
+    pub(crate) fn start_ais(&mut self, source: crate::ais::Source) {
+        let waker = self.waker.clone();
+        self.ais.start(source, move || {
+            if let Some(w) = &waker {
+                w()
+            }
+        });
+    }
+
     /// `load_settings`: start from the saved settings (off for headless
     /// runs, so their output doesn't depend on what was saved).
     pub fn new(index: Index, grid: DepthGrid, proj: Proj, load_settings: bool) -> Tools {
@@ -420,6 +432,7 @@ impl Tools {
             tx,
             rx,
             waker: None,
+            ais: crate::ais::Store::default(),
             sync: false,
             grid_dirty: None,
             grid_release: false,

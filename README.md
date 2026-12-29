@@ -73,6 +73,36 @@ cargo run --release -- chart.mbtiles --screenshot out.png --dpr 2               
 cargo run --release -- --help
 ```
 
+### Ships (AIS)
+
+With an RTL-SDR dongle (RTL2832U with an R820T, R820T2 or R828D tuner) and an antenna for marine
+VHF, RustCPN shows the ships around that send AIS. The button with the sending triangle (under
+search, on a computer) starts and stops listening, and `--ais` starts with it on. It is off until
+asked for, since a dongle uses power all the time it listens.
+
+A ship is a triangle pointing its way: filled while it moves, with a line to where it will be in
+three minutes, and hollow while still. One that sends no heading or course is a circle, and a
+navigation mark a diamond (from zoom 11). Names show from zoom 12. A tap on a ship gives its
+speed, course, size and destination; its pin moves with it. A ship not heard for a while is drawn
+faint (2 minutes under way, 7 at rest), and dropped after 15 minutes. Names come only every six
+minutes, so new ships go by their number at first.
+
+Both AIS channels (161.975 and 162.025 MHz) are received at once. Cheap dongles can be tuned tens of
+ppm off; the receiver finds and follows that by itself, once it has heard a message, and remembers
+it for the next start. While nothing is heard it looks for another only 10 seconds a minute, to save
+power. No driver or C library is needed on macOS and Linux; Windows needs a WinUSB driver on the
+dongle. iOS gives apps no access to USB radios.
+
+`--ais-file RECORDING.iq` plays a recording instead (unsigned 8-bit I/Q, 1.536 MS/s around
+162.000 MHz); with `--screenshot` all of it is read first, and `RUSTCPN_DEBUG_SHIP=MMSI` opens a
+ship. The code is in `src/ais/`.
+
+A message whose checksum is wrong is repaired when changing one or two of its least certain bits
+makes it right. A ship heard only through such messages shows once two of them agree.
+
+AIS here is receive only and shows only ships that send it and are in radio range. It does not
+replace a lookout.
+
 ### The phone layout and GPS
 
 Phone, tablet and desktop share one layout (`src/mobile.rs`). On a wide screen (an iPad, a desktop
@@ -250,7 +280,7 @@ All environment variables at a glance (the debug ones are read once, in `src/deb
 |---|---|
 | Settings files | `RUSTCPN_SETTINGS`, `RUSTCPN_BOOKMARKS`, `RUSTCPN_LAST_CHART`, `RUSTCPN_LAST_STYLE` |
 | Run options | `RUSTCPN_ORIENTATION`, `RUSTCPN_NO_CACHE` |
-| Screenshot fixtures | `RUSTCPN_NAVIGATING`, `RUSTCPN_DEBUG_LOCKED`, `RUSTCPN_DEBUG_FREE`, `RUSTCPN_DEBUG_SAVED`, `RUSTCPN_DEBUG_QUERY`, `RUSTCPN_DEBUG_START_PICKER`, `RUSTCPN_DEBUG_DASH_H`, `RUSTCPN_DEBUG_PIN`, `RUSTCPN_DEBUG_ROUTE_TO`, `RUSTCPN_DEBUG_SHEET`, `RUSTCPN_DEBUG_ZONE`, `RUSTCPN_DEBUG_KEY`, `RUSTCPN_DEBUG_WHATS_HERE`, `RUSTCPN_SIM_ACCURACY`, `RUSTCPN_SIM_AGE` |
+| Screenshot fixtures | `RUSTCPN_NAVIGATING`, `RUSTCPN_DEBUG_LOCKED`, `RUSTCPN_DEBUG_FREE`, `RUSTCPN_DEBUG_SAVED`, `RUSTCPN_DEBUG_QUERY`, `RUSTCPN_DEBUG_START_PICKER`, `RUSTCPN_DEBUG_DASH_H`, `RUSTCPN_DEBUG_PIN`, `RUSTCPN_DEBUG_SHIP`, `RUSTCPN_DEBUG_ROUTE_TO`, `RUSTCPN_DEBUG_SHEET`, `RUSTCPN_DEBUG_ZONE`, `RUSTCPN_DEBUG_KEY`, `RUSTCPN_DEBUG_WHATS_HERE`, `RUSTCPN_SIM_ACCURACY`, `RUSTCPN_SIM_AGE` |
 | Diagnostics | `RUSTCPN_DEBUG_IDENTIFY`, `RUSTCPN_DEBUG_ICONS`, `RUSTCPN_NO_DECLUTTER`, `RUSTCPN_DEBUG_SIZES`, `RUSTCPN_NARROW_DEBUG`, `RUSTCPN_TIMING`, `RUSTCPN_DEBUG_TESS`, `RUSTCPN_S101_TRACE`, `RUSTCPN_S101_DUMP` |
 | iOS scripts | `RUSTCPN_TEAM`, `RUSTCPN_BUNDLE_ID`, `RUSTCPN_FEATURES` (Cargo features for `ios/build.sh`, e.g. `s101`) |
 

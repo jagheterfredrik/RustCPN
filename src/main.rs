@@ -10,6 +10,7 @@
 //!             [--shore M] [--shortest] [--narrow-width M] [--grid]
 //!             [--bench FRAMES] [--msaa 1|2|4|8] [--switch-to CHART] [--switch-style STYLE]
 //!             [--mobile] [--sim-gps LON,LAT,KNOTS,COURSE] [--orientation north|course] [--rotation DEG]
+//!             [--ais] [--ais-file RECORDING.iq]
 //!
 //! Drag (mouse or one finger) to pan, scroll/pinch (trackpad or two fingers) to zoom, twist (trackpad or two fingers)
 //! to turn; on a touch screen double tap or tap-drag (down in, up out) zooms in and a two-finger tap out (src/gesture.rs);
@@ -25,6 +26,7 @@
 // it is started from Explorer. See `attach_console` for terminals.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ais;
 mod debug;
 mod draw;
 mod geo;
@@ -111,6 +113,8 @@ struct Args {
     mobile: bool,
     /// A simulated own position: start, speed (kn) and course.
     sim_gps: Option<[f64; 4]>,
+    /// Ships from an AIS dongle, or from a recording of one.
+    ais: Option<ais::Source>,
     /// North up or course up for this run (overrides the saved choice).
     orientation: Option<orient::Mode>,
     /// A fixed rotation (bearing at the top, °), for testing.
@@ -147,6 +151,7 @@ fn parse_args() -> anyhow::Result<Args> {
         switch_style: None,
         mobile: cfg!(target_os = "ios"),
         sim_gps: None,
+        ais: None,
         orientation: None,
         rotation: None,
     };
@@ -168,6 +173,8 @@ fn parse_args() -> anyhow::Result<Args> {
                 anyhow::ensure!(v.len() == 4, "--sim-gps LON,LAT,KNOTS,COURSE");
                 a.sim_gps = Some([v[0], v[1], v[2], v[3]]);
             }
+            "--ais" => a.ais = Some(ais::Source::Dongle),
+            "--ais-file" => a.ais = Some(ais::Source::Recording(val()?.into())),
             "--orientation" => {
                 let v = val()?;
                 a.orientation = Some(orient::Mode::parse(&v).ok_or_else(|| anyhow::anyhow!("--orientation: north or course, not {v}"))?);
@@ -214,7 +221,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "-h" | "--help" => {
                 println!(
                     "{}",
-                    include_str!("main.rs").lines().take(18).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
+                    include_str!("main.rs").lines().take(19).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
                 );
                 std::process::exit(0);
             }
@@ -2515,6 +2522,9 @@ fn run() -> anyhow::Result<()> {
         app.pending_route = Some((ma, mb));
     }
 
+    if let (Some(ais::Source::Recording(f)), true) = (&app.args.ais, app.args.screenshot.is_some()) {
+        app.tools.ais.load(f)?;
+    }
     if let Some(out) = app.args.screenshot.clone() {
         return app.screenshot(&out);
     }
@@ -2527,6 +2537,9 @@ fn run() -> anyhow::Result<()> {
     app.tools.waker = Some(Arc::new(move || {
         let _ = proxy.send_event(());
     }));
+    if let Some(source) = app.args.ais.clone() {
+        app.tools.start_ais(source);
+    }
     if let Some((a, b)) = app.pending_route.take() {
         app.tools.set_route(a, b);
     }

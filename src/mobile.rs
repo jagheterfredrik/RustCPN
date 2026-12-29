@@ -247,6 +247,14 @@ pub struct Mobile {
     /// Where the pin opened from the search list is: that pin has a back
     /// button to the list (and slides in over it, docked) in place of close.
     list_pin: Option<[f64; 2]>,
+    /// Ships from AIS, as of the store's generation; where each drawn one is
+    /// on screen (index into them); the one open in the pin sheet and where;
+    /// and the hint beside the AIS button.
+    ships: (u64, Vec<crate::ais::Ship>),
+    ships_drawn: Vec<(Pos2, usize)>,
+    ship_sel: Option<(u32, [f64; 2])>,
+    ais_status: crate::ais::Status,
+    ais_hint: Option<(&'static str, f64)>,
     /// Docked: sliding back from such a pin to the list.
     going_back: bool,
     /// Docked: the column's rect, to clip pages sliding across it.
@@ -587,6 +595,11 @@ impl Mobile {
             glass: 0.0,
             last_pin: None,
             list_pin: None,
+            ships: (0, Vec::new()),
+            ships_drawn: Vec::new(),
+            ship_sel: None,
+            ais_status: crate::ais::Status::Off,
+            ais_hint: None,
             going_back: false,
             clip: None,
             clear_when_hidden: false,
@@ -611,7 +624,7 @@ impl Mobile {
     /// Outside the safe zone: the warning pulses; or a hint is fading
     /// (wants a frame now and then).
     pub fn pulsing(&self) -> bool {
-        self.outside || self.hint.is_some() || self.compass_hint.is_some()
+        self.outside || self.hint.is_some() || self.compass_hint.is_some() || self.ais_hint.is_some()
     }
 
     /// Following the own ship (locked or not).
@@ -731,6 +744,7 @@ impl Mobile {
         let left = if self.wide { column_w(vp, ins) } else { ins.left };
         let fr = Frame { vp, ins, now, fix, age, lost, speed, rot: v.rotation(), left };
         self.step_fly(ctx, v, fr);
+        self.update_ships(v, tools, now);
         // With the pointer in the see-through title bar the chart under it
         // is frosted (drawn by the renderer).
         if debug().title_glass {
@@ -774,6 +788,7 @@ impl Mobile {
         let ink = if *v.night { Color32::from_rgb(200, 215, 230) } else { NAVY };
         self.paint_zone(&bg, v, tools, vp);
         tools.paint_overlay(ctx, v);
+        self.ships_drawn = crate::ais::paint(&bg, v, &self.ships.1);
         let route = self.route_progress(&bg, v, tools, fix, ink);
         let below = |top: f32| Rect::from_min_max(pos2(0.0, top), pos2(vp.x, vp.y));
         if full {
@@ -886,6 +901,7 @@ impl Mobile {
         let ink = if *v.night { Color32::from_rgb(200, 215, 230) } else { NAVY };
         self.paint_zone(&bg, v, tools, vp);
         tools.paint_overlay(ctx, v);
+        self.ships_drawn = crate::ais::paint(&bg, v, &self.ships.1);
         let route = self.route_progress(&bg, v, tools, fix, ink);
         if let Some(f) = fix {
             own_ship(&bg, v, f, ink, fr.lost);
@@ -1117,8 +1133,16 @@ impl Mobile {
         match self.pin {
             Some((w, _)) => {
                 if self.pin_info.as_ref().map(|p| p.0) != Some(w) {
-                    let hits = v.scene.source.features_at(w, 16.0 / v.cam.scale);
-                    self.pin_info = Some((w, crate::identify::describe_hits(&hits, Some(v.symbols))));
+                    let ship = self.ship_sel.filter(|(_, sw)| *sw == w);
+                    let ship = ship.and_then(|(m, _)| self.ships.1.iter().find(|s| s.mmsi == m));
+                    let infos = match ship {
+                        Some(s) => vec![s.info(w)],
+                        None => {
+                            let hits = v.scene.source.features_at(w, 16.0 / v.cam.scale);
+                            crate::identify::describe_hits(&hits, Some(v.symbols))
+                        }
+                    };
+                    self.pin_info = Some((w, infos));
                 }
                 let infos = &self.pin_info.as_ref().expect("set just above").1;
                 let indent = infos.iter().any(|i| i.icon.is_some());
@@ -1322,6 +1346,11 @@ impl Mobile {
             self.start.picked = Some(v.cam.screen_to_world([t.x as f64, t.y as f64], v.vp));
             self.tap = None;
         }
+        // A tap on a ship opens it: ships move, so they go before what is charted.
+        if let Some(i) = self.tap.and_then(|t| crate::ais::hit(&self.ships_drawn, t)) {
+            self.tap = None;
+            self.open_ship(v, i);
+        }
         // A tap on a saved place's star opens it; elsewhere closes sheets.
         if let Some(t) = self.tap.take() {
             let hit = tools
@@ -1349,6 +1378,58 @@ impl Mobile {
                 },
             }
         }
+    }
+
+    /// Takes in what AIS has heard since the last frame. An open ship's pin
+    /// moves along with it.
+    fn update_ships(&mut self, v: &View, tools: &Tools, now: f64) {
+        use crate::ais::Status;
+        let status = tools.ais.status();
+        if status != self.ais_status {
+            self.ais_status = status;
+            self.ais_hint = match status {
+                Status::Searching => Some(("Listening for ships", now)),
+                Status::NoDongle => Some(("No AIS receiver found", now)),
+                Status::Stopped => Some(("AIS receiver stopped", now)),
+                Status::Off | Status::Receiving => None,
+            };
+        }
+        let generation = tools.ais.generation();
+        if generation == self.ships.0 {
+            return;
+        }
+        self.ships = (generation, tools.ais.ships());
+        if let Some(m) = debug().ship.filter(|_| self.ship_sel.is_none())
+            && let Some(i) = self.ships.1.iter().position(|s| s.mmsi == m)
+        {
+            self.open_ship(v, i);
+        }
+        let Some((mmsi, old)) = self.ship_sel else { return };
+        if self.pin.as_ref().map(|p| p.0) != Some(old) {
+            self.ship_sel = None;
+            return;
+        }
+        // Rebuilt with what is new, also when it has not moved.
+        self.pin_info = None;
+        if let Some(s) = self.ships.1.iter().find(|s| s.mmsi == mmsi) {
+            let w = crate::lonlat_to_world(v.scene, s.lon, s.lat);
+            self.pin = Some((w, Some(s.title())));
+            self.ship_sel = Some((mmsi, w));
+            // Moved, not dropped anew: a hidden column stays hidden.
+            if self.last_pin == Some(old) {
+                self.last_pin = Some(w);
+            }
+        }
+    }
+
+    /// Opens ship `i` in the pin sheet.
+    fn open_ship(&mut self, v: &View, i: usize) {
+        let s = &self.ships.1[i];
+        let w = crate::lonlat_to_world(v.scene, s.lon, s.lat);
+        self.pin = Some((w, Some(s.title())));
+        self.ship_sel = Some((s.mmsi, w));
+        self.pin_info = None;
+        self.list = false;
     }
 
     /// The round buttons at the right edge.
@@ -1396,7 +1477,23 @@ impl Mobile {
         // A desktop window has no GPS: no locate button, and the compass
         // only while the chart is turned, to bring north up again.
         let desktop = !cfg!(target_os = "ios") && !self.preview;
-        let compass_pos = pos2(x, saved_pos.y + BUTTON + GAP);
+        // Ships from AIS, where a receiver can be plugged in. Off until asked
+        // for: the dongle uses power all the time it listens.
+        let ais_pos = pos2(x, saved_pos.y + BUTTON + GAP);
+        if desktop {
+            let on = self.ais_status.on();
+            if self.button(ctx, "ais", ais_pos, |p, r| crate::ais::icon(p, r, if on { YELLOW } else { Color32::WHITE })) {
+                if on {
+                    tools.ais.stop();
+                } else {
+                    tools.start_ais(crate::ais::Source::Dongle);
+                }
+            }
+            if !hint_label(ctx, "mais_hint", pos2(ais_pos.x - GAP, ais_pos.y + BUTTON / 2.0), self.ais_hint, now) {
+                self.ais_hint = None;
+            }
+        }
+        let compass_pos = if desktop { ais_pos + vec2(0.0, BUTTON + GAP) } else { ais_pos };
         if !desktop || v.rotation() != 0.0 {
             self.compass_button(ctx, compass_pos, tools, fr, v.rotation());
         }
