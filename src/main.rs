@@ -1360,6 +1360,11 @@ impl App {
             self.chart_dirty = false;
             self.chart_draws += 1;
         }
+        // The window system gave no frame to draw in: try again shortly.
+        if shot.is_none() && !matches!(drawn, Ok(true)) {
+            let wait = Duration::from_millis(if drawn.is_ok() { 16 } else { 250 });
+            self.next_repaint = Some(Instant::now() + wait);
+        }
         drawn.map(|_| ())
     }
 
@@ -1731,7 +1736,8 @@ impl ApplicationHandler<()> for App {
                 // effects). Over the chart that would redraw the whole chart
                 // on each mouse move, so only do it over the panel, or once
                 // more when the pointer leaves it to clear hover highlights.
-                let mut repaint = r.repaint;
+                // It also asks for one on every redraw, which would never end.
+                let mut repaint = r.repaint && !matches!(ev, WindowEvent::RedrawRequested);
                 if let WindowEvent::CursorMoved { position, .. } = &ev {
                     let ppp = gui.ctx.pixels_per_point() as f64;
                     let p = egui::pos2((position.x / ppp) as f32, (position.y / ppp) as f32);
